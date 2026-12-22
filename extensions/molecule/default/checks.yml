@@ -1,0 +1,595 @@
+---
+- name: Check that the role catches changes made after the hardening
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    hardening_packages_enabled: false
+    hardening_sysctl_enabled: false
+    hardening_modules_enabled: false
+    hardening_coredump_enabled: false
+    hardening_ctrl_alt_del_enabled: false
+    hardening_auth_enabled: false
+    hardening_sudo_enabled: false
+    hardening_crypto_enabled: false
+    hardening_ssh_enabled: false
+    hardening_auditd_enabled: false
+    hardening_journald_enabled: false
+    hardening_permissions_enabled: false
+    hardening_firewall_enabled: false
+    hardening_updates_enabled: false
+    hardening_aide_enabled: false
+    hardening_fips_enabled: false
+    in_container: "{{ ansible_facts['virtualization_type'] in ['container', 'docker', 'lxc', 'podman'] }}"
+    profile: "{{ hardening_profile | default('recommended') }}"
+    # The PAM files that the role reads, through their symbolic links into /etc/authselect on the Red Hat family.
+    pam_files: >-
+      {{ ['/etc/pam.d/common-auth', '/etc/pam.d/common-password'] if ansible_facts['os_family'] == 'Debian'
+         else ['/etc/pam.d/system-auth', '/etc/pam.d/password-auth'] }}
+    pam_auth_files: "{{ ['/etc/pam.d/common-auth'] if ansible_facts['os_family'] == 'Debian' else pam_files }}"
+    match_file: /etc/ssh/sshd_config.d/50-hardening-check.conf
+  tasks:
+    - name: Loosen the SSH settings for one user in a Match block
+      block:
+        - name: Record the managed SSH settings before the check
+          ansible.builtin.stat:
+            path: /etc/ssh/sshd_config.d/00-hardening.conf
+          register: ssh_settings_before
+
+        - name: Write a Match block that allows password logins for one user
+          ansible.builtin.copy:
+            content: |
+              Match User hardening-check
+                  PasswordAuthentication yes
+            dest: "{{ match_file }}"
+            owner: root
+            group: root
+            mode: "0600"
+
+        - name: Run the SSH area with the Match block
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_ssh_enabled: true
+            hardening_ssh_max_sessions: 9
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Check that the check of the Match blocks stopped the run
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Verify that no Match block loosens the hardening settings$')
+              - "ansible_failed_result.msg is search(match_file ~ ' line 2: PasswordAuthentication yes in Match User hardening-check')"
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+
+        - name: Read the managed SSH settings after the check
+          ansible.builtin.stat:
+            path: /etc/ssh/sshd_config.d/00-hardening.conf
+          register: ssh_settings_after
+
+        - name: Verify that the refused run left the managed settings intact
+          ansible.builtin.assert:
+            that: ssh_settings_after.stat.checksum == ssh_settings_before.stat.checksum
+            quiet: true
+
+    - name: Keep a Match block that loosens the SSH settings on request
+      ansible.builtin.include_role:
+        name: gh_26zl.linux_hardening.hardening
+      vars:
+        hardening_ssh_enabled: true
+        hardening_ssh_match_overrides_allowed: true
+
+    - name: Accept a Match block that tightens the SSH settings
+      block:
+        - name: Write a Match block that tightens the settings for one user
+          ansible.builtin.copy:
+            content: |
+              Match User hardening-check
+                  PasswordAuthentication no
+                  MaxAuthTries 2
+                  X11Forwarding no
+                  ClientAliveInterval 1m
+            dest: "{{ match_file }}"
+            owner: root
+            group: root
+            mode: "0600"
+
+        - name: Run the SSH area with the stricter Match block
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_ssh_enabled: true
+      always:
+        - name: Remove the Match block
+          ansible.builtin.file:
+            path: "{{ match_file }}"
+            state: absent
+
+    - name: Reload the SSH server in the run after one that a check stopped
+      vars:
+        reload_marker: /run/hardening-sshd-reload-pending
+      block:
+        - name: Set a keyword above the Include line, where the settings of the role cannot replace it
+          ansible.builtin.lineinfile:
+            path: /etc/ssh/sshd_config
+            line: MaxSessions 3
+            insertbefore: BOF
+
+        - name: Run the SSH area with a changed setting
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_ssh_enabled: true
+            hardening_ssh_max_auth_tries: 2
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: The role accepted a setting that sshd does not use.
+      rescue:
+        - name: Check that the check of the effective settings stopped the run
+          ansible.builtin.assert:
+            that: ansible_failed_task.name is search('Verify that the hardening settings are in effect$')
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+
+        - name: Read the note of the pending reload
+          ansible.builtin.stat:
+            path: "{{ reload_marker }}"
+          register: reload_pending
+
+        - name: Check that the stopped run left the reload pending
+          ansible.builtin.assert:
+            that: reload_pending.stat.exists
+            quiet: true
+
+        - name: Remove the keyword above the Include line
+          ansible.builtin.lineinfile:
+            path: /etc/ssh/sshd_config
+            line: MaxSessions 3
+            state: absent
+
+        - name: Run the SSH area again with the same setting
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_ssh_enabled: true
+            hardening_ssh_max_auth_tries: 2
+
+        - name: Read the note of the pending reload again
+          ansible.builtin.stat:
+            path: "{{ reload_marker }}"
+          register: reload_done
+
+        - name: Check that the run reloaded the SSH server without changing a file
+          ansible.builtin.assert:
+            that: not reload_done.stat.exists
+            quiet: true
+      always:
+        - name: Remove the keyword above the Include line if it is still there
+          ansible.builtin.lineinfile:
+            path: /etc/ssh/sshd_config
+            line: MaxSessions 3
+            state: absent
+
+        - name: Put the SSH settings back
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_ssh_enabled: true
+
+    # The basic profile leaves PAM as the distribution ships it.
+    - name: Check the PAM stack with failure recording commented out
+      when: profile != 'basic'
+      block:
+        - name: Keep a copy of the PAM files
+          ansible.builtin.slurp:
+            src: "{{ item }}"
+          register: pam_copies
+          loop: "{{ pam_files }}"
+
+        - name: Comment out authfail while keeping preauth
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '^([ \t]*auth[ \t][^#\r\n]*\bpam_faillock\.so[ \t]+authfail\b.*)$'
+            replace: '# \1'
+          register: pam_authfail_removed
+          loop: "{{ pam_auth_files }}"
+
+        - name: Check that the test removed authfail from every stack
+          ansible.builtin.assert:
+            that: pam_authfail_removed.results | selectattr('changed') | list | length == pam_auth_files | length
+            quiet: true
+
+        - name: Run the auth area without failure recording
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_auth_enabled: true
+
+        # authselect may regenerate its own files, while pam-auth-update preserves local edits.
+        - name: Read the PAM auth files still lacking authfail
+          ansible.builtin.command:
+            argv: >-
+              {{ ['grep', '-L', '-E', '^[[:space:]]*auth[[:space:]][^#]*pam_faillock[.]so[[:space:]]+authfail([[:space:]#]|$)'] + pam_auth_files }}
+          register: faillock_lines
+          changed_when: false
+          failed_when: faillock_lines.rc > 1
+
+        - name: Check that the role restored failure recording
+          ansible.builtin.assert:
+            that: faillock_lines.stdout_lines | length == 0
+            fail_msg: "The run ended without authfail in {{ faillock_lines.stdout_lines | join(', ') }}."
+            quiet: true
+      rescue:
+        - name: Check that the faillock assertion stopped the run
+          ansible.builtin.assert:
+            that: ansible_failed_task.name is search('Verify the faillock calls after configuration$')
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+      always:
+        - name: Put the PAM files back
+          ansible.builtin.copy:
+            content: "{{ item.content | b64decode }}"
+            dest: "{{ item.item }}"
+            follow: true
+            mode: "0644"
+          loop: "{{ pam_copies.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+    - name: Check the PAM stack with password checks that are commented out
+      when: profile != 'basic'
+      block:
+        - name: Comment out the password checks
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '^([ \t]*password[ \t].*\bpam_pwquality\.so\b.*)$'
+            replace: '# \1'
+          loop: "{{ pam_files }}"
+
+        - name: Run the auth area without the password checks
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_auth_enabled: true
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Check that the check of the password rules stopped the run
+          ansible.builtin.assert:
+            that: ansible_failed_task.name is search('Check that the password rules apply$')
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+      always:
+        - name: Put the PAM files back
+          ansible.builtin.copy:
+            content: "{{ item.content | b64decode }}"
+            dest: "{{ item.item }}"
+            follow: true
+            mode: "0644"
+          loop: "{{ pam_copies.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+    - name: Check the PAM stack with nullok in comments
+      when: profile != 'basic'
+      block:
+        - name: Mention nullok in comments
+          ansible.builtin.replace:
+            path: "{{ item }}"
+            regexp: '^([ \t]*auth[ \t].*\bpam_unix\.so\b.*)$'
+            replace: '\1 # nullok'
+          loop: "{{ pam_files }}"
+
+        # pam_unix still refuses empty passwords, so the role has nothing to rewrite.
+        - name: Run the auth area with nullok in comments
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_auth_enabled: true
+      always:
+        - name: Put the PAM files back
+          ansible.builtin.copy:
+            content: "{{ item.content | b64decode }}"
+            dest: "{{ item.item }}"
+            follow: true
+            mode: "0644"
+          loop: "{{ pam_copies.results }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+    # Named to sort after the role's hardening.conf, so that journald reads it last.
+    - name: Refuse a journald drop-in that keeps the journal in memory
+      block:
+        - name: Write a drop-in that keeps the journal in memory
+          ansible.builtin.copy:
+            content: |
+              [Journal]
+              Storage=volatile
+            dest: /etc/systemd/journald.conf.d/zz-hardening-check.conf
+            owner: root
+            group: root
+            mode: "0644"
+
+        - name: Run the journald area with the drop-in
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_journald_enabled: true
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Check that the journald check stopped the run
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Check that no other journald setting keeps the journal off the disk$')
+              - ansible_failed_result.msg is search('^/etc/systemd/journald.conf.d/zz-hardening-check.conf sets Storage=volatile,')
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+      always:
+        - name: Remove the drop-in
+          ansible.builtin.file:
+            path: /etc/systemd/journald.conf.d/zz-hardening-check.conf
+            state: absent
+
+    # Containers have no audit rules of their own, and locked rules cannot be deleted. Another file loads a rule with
+    # the key of the deleted one, so the kernel has as many rules with that key as before.
+    - name: Load an audit rule again that was deleted from the kernel
+      when:
+        - not in_container | bool
+        - not hardening_auditd_immutable | default(profile == 'extreme') | bool
+      block:
+        - name: Add a rule of another file with the key time-change
+          ansible.builtin.copy:
+            content: "-w /etc/hardening-check -p wa -k time-change\n"
+            dest: /etc/audit/rules.d/50-hardening-check.rules
+            mode: "0640"
+
+        - name: Load the rule of the other file
+          ansible.builtin.command: augenrules --load
+          changed_when: true
+
+        - name: Delete the audit rule that watches /etc/localtime
+          ansible.builtin.command: auditctl -W /etc/localtime -p wa -k time-change
+          changed_when: true
+
+        - name: Run the audit area
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_auditd_enabled: true
+
+        - name: Read the loaded audit rules
+          ansible.builtin.command: auditctl -l
+          register: audit_rules
+          changed_when: false
+
+        - name: Check that the role loaded the rule again
+          ansible.builtin.assert:
+            that: "'-w /etc/localtime -p wa -k time-change' in audit_rules.stdout_lines"
+            quiet: true
+      always:
+        - name: Remove the other file
+          ansible.builtin.file:
+            path: /etc/audit/rules.d/50-hardening-check.rules
+            state: absent
+
+        - name: Load the rules without the other file
+          ansible.builtin.command: augenrules --load
+          changed_when: true
+
+    - name: Read whether firewalld runs
+      ansible.builtin.command: systemctl is-active firewalld  # noqa: command-instead-of-module
+      register: firewalld_state
+      changed_when: false
+      failed_when: false
+
+    - name: Keep the rules that firewalld has at runtime only
+      when: firewalld_state.stdout == 'active'
+      block:
+        - name: Open a port at runtime only
+          ansible.builtin.command: firewall-cmd --add-port=9998/tcp
+          changed_when: true
+
+        - name: Run the firewall area with a port to add
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_firewall_enabled: true
+            hardening_firewall_allowed_ports:
+              - 22/tcp
+              - 9997/tcp
+
+        - name: Read the ports of the running firewall and of its permanent configuration
+          ansible.builtin.command: "{{ item }}"
+          register: firewalld_ports
+          changed_when: false
+          loop:
+            - firewall-cmd --list-ports
+            - firewall-cmd --permanent --list-ports
+
+        - name: Check that the port opened at runtime stays open and that the new port is open in both
+          ansible.builtin.assert:
+            that:
+              - "'9998/tcp' in firewalld_ports.results[0].stdout | split"
+              - "'9997/tcp' in firewalld_ports.results[0].stdout | split"
+              - "'9997/tcp' in firewalld_ports.results[1].stdout | split"
+              - "'9998/tcp' not in firewalld_ports.results[1].stdout | split"
+            quiet: true
+      always:
+        - name: Close the ports of the test
+          ansible.builtin.command: "{{ item }}"
+          changed_when: true
+          failed_when: false
+          loop:
+            - firewall-cmd --remove-port=9998/tcp
+            - firewall-cmd --remove-port=9997/tcp
+            - firewall-cmd --permanent --remove-port=9997/tcp
+
+    - name: Refuse a default zone of firewalld that accepts every connection
+      when: firewalld_state.stdout == 'active'
+      block:
+        - name: Read the default zone of firewalld
+          ansible.builtin.command: firewall-cmd --get-default-zone
+          register: firewalld_zone
+          changed_when: false
+
+        - name: Make the trusted zone the default zone
+          ansible.builtin.command: firewall-cmd --set-default-zone=trusted
+          changed_when: true
+
+        - name: Run the firewall area with the trusted zone
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_firewall_enabled: true
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Check that the check of the default zone stopped the run
+          ansible.builtin.assert:
+            that: ansible_failed_task.name is search('Check that the default zone of firewalld blocks connections$')
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+      always:
+        - name: Make the zone the default zone again
+          ansible.builtin.command: firewall-cmd --set-default-zone={{ firewalld_zone.stdout }}
+          changed_when: true
+          when: firewalld_zone.stdout | default('') | length > 0
+
+    - name: Refuse a runtime source binding in another firewalld zone
+      when: firewalld_state.stdout == 'active'
+      vars:
+        firewalld_other_zone: "{{ 'block' if firewalld_zone.stdout == 'drop' else 'drop' }}"
+      block:
+        - name: Assign a test source to the other zone at runtime
+          ansible.builtin.command: firewall-cmd --zone={{ firewalld_other_zone }} --add-source=192.0.2.0/24
+          register: firewalld_test_source
+          changed_when: true
+
+        - name: Run the firewall area with the source binding
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+            apply:
+              check_mode: true
+          vars:
+            hardening_firewall_enabled: true
+
+        - name: Fail if the role accepted the runtime source binding
+          ansible.builtin.fail:
+            msg: The role did not reject the runtime source binding.
+      rescue:
+        - name: Check that the role refused the runtime source binding
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Refuse firewalld configurations that may use a non-default zone$')
+              - "'runtime zone ' ~ firewalld_other_zone in ansible_failed_result.msg"
+            quiet: true
+      always:
+        - name: Remove the runtime source binding
+          ansible.builtin.command: firewall-cmd --zone={{ firewalld_other_zone }} --remove-source=192.0.2.0/24
+          changed_when: true
+          when: firewalld_test_source is succeeded
+
+    - name: Refuse to start firewalld with an interface in another zone
+      when: firewalld_state.stdout == 'active'
+      vars:
+        firewalld_other_zone: "{{ 'block' if firewalld_zone.stdout == 'drop' else 'drop' }}"
+        firewalld_test_device: "{{ ansible_facts['default_ipv4']['interface'] }}"
+      block:
+        - name: Stop firewalld
+          ansible.builtin.service:
+            name: firewalld
+            state: stopped
+          register: firewalld_test_stop
+
+        - name: Assign the default route interface to the other zone before startup
+          ansible.builtin.command:
+            argv: [firewall-offline-cmd, "--zone={{ firewalld_other_zone }}", "--add-interface={{ firewalld_test_device }}"]
+          register: firewalld_test_interface
+          changed_when: true
+
+        - name: Run the firewall area before firewalld starts
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+            apply:
+              check_mode: true
+          vars:
+            hardening_firewall_enabled: true
+
+        - name: Fail if the role accepted the permanent interface binding
+          ansible.builtin.fail:
+            msg: The role did not reject the permanent interface binding.
+      rescue:
+        - name: Check that the role refused the permanent interface binding
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Refuse firewalld configurations that may use a non-default zone$')
+              - "'permanent zone ' ~ firewalld_other_zone in ansible_failed_result.msg"
+            quiet: true
+      always:
+        - name: Remove the permanent interface binding
+          ansible.builtin.command:
+            argv: [firewall-offline-cmd, "--zone={{ firewalld_other_zone }}", "--remove-interface={{ firewalld_test_device }}"]
+          changed_when: true
+          when:
+            - firewalld_test_interface is defined
+            - firewalld_test_interface is succeeded
+
+        - name: Restart firewalld
+          ansible.builtin.service:
+            name: firewalld
+            state: started
+          when: firewalld_test_stop is succeeded
+
+    - name: Read whether NetworkManager runs
+      ansible.builtin.command: systemctl is-active NetworkManager  # noqa: command-instead-of-module
+      register: firewalld_test_network_manager
+      changed_when: false
+      failed_when: false
+      when: firewalld_state.stdout == 'active'
+
+    - name: Refuse a NetworkManager profile that selects another firewalld zone
+      when: firewalld_test_network_manager.stdout | default('') == 'active'
+      vars:
+        firewalld_other_zone: "{{ 'block' if firewalld_zone.stdout == 'drop' else 'drop' }}"
+      block:
+        - name: Create a test profile for the other zone
+          ansible.builtin.command: >-
+            nmcli connection add type dummy ifname hardening-check con-name hardening-zone-check
+            connection.autoconnect no connection.zone {{ firewalld_other_zone }}
+          register: firewalld_test_profile
+          changed_when: true
+
+        - name: Run the firewall area with the test profile
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+            apply:
+              check_mode: true
+          vars:
+            hardening_firewall_enabled: true
+
+        - name: Fail if the role accepted the test profile
+          ansible.builtin.fail:
+            msg: The role did not reject the NetworkManager profile.
+      rescue:
+        - name: Check that the role refused the NetworkManager profile
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Refuse firewalld configurations that may use a non-default zone$')
+              - "'NetworkManager connection' in ansible_failed_result.msg"
+            quiet: true
+      always:
+        - name: Remove the test profile
+          ansible.builtin.command: nmcli connection delete id hardening-zone-check
+          changed_when: true
+          when: firewalld_test_profile is succeeded

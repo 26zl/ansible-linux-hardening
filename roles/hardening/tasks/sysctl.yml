@@ -1,0 +1,52 @@
+---
+- name: Check whether the kernel has IPv6 enabled
+  ansible.builtin.stat:
+    path: /proc/sys/net/ipv6
+  register: __hardening_ipv6
+
+- name: Find the kernel parameters that this kernel lacks
+  ansible.builtin.command:
+    argv: "{{ ['sh', '-c', __hardening_sysctl_absent_script, 'sh'] + (__hardening_sysctl_all | list | reject('search', '/') | sort) }}"
+  register: __hardening_sysctl_absent
+  changed_when: false
+  check_mode: false
+  when: not __hardening_container
+
+- name: Name the kernel parameters that are left out
+  ansible.builtin.debug:
+    msg: >-
+      This kernel lacks {{ __hardening_sysctl_reported | join(', ') }}, so the role leaves
+      {{ 'it' if __hardening_sysctl_reported | length == 1 else 'them' }} out of /etc/sysctl.d/zz-hardening.conf.
+  vars:
+    # Without IPv6 the whole net.ipv6 tree is missing, which is expected.
+    __hardening_sysctl_reported: >-
+      {{ __hardening_sysctl_missing if __hardening_ipv6.stat.exists
+         else __hardening_sysctl_missing | reject('match', 'net[.]ipv6[.]') | list }}
+  when: __hardening_sysctl_reported | length > 0
+
+# Named to sort last, because the last file that sets a parameter wins at boot.
+- name: Write the kernel parameters
+  ansible.builtin.template:
+    src: sysctl.conf.j2
+    dest: /etc/sysctl.d/zz-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Read the live kernel parameters
+  ansible.builtin.command:
+    argv: "{{ ['sysctl', '-e'] + (__hardening_sysctl | list | sort) }}"
+  register: __hardening_sysctl_live
+  changed_when: false
+  check_mode: false
+  when: not __hardening_container
+
+# Compared with the live values, so a parameter changed behind the file is set again.
+- name: Apply the kernel parameters
+  ansible.builtin.command: sysctl -e -p /etc/sysctl.d/zz-hardening.conf
+  changed_when: true
+  when:
+    - not __hardening_container
+    - >-
+      __hardening_sysctl_live.stdout_lines | map('replace', '\t', ' ')
+      | difference(__hardening_sysctl_lines) | length > 0

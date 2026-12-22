@@ -1,0 +1,213 @@
+---
+- name: Gather the facts the role depends on
+  ansible.builtin.setup:
+    gather_subset:
+      - min
+      - virtual
+  when: >-
+    ansible_facts['distribution'] is not defined
+    or ansible_facts['fips'] is not defined
+    or ansible_facts['pkg_mgr'] is not defined
+    or ansible_facts['userspace_bits'] is not defined
+    or ansible_facts['virtualization_role'] is not defined
+  tags: always
+
+- name: Check that the distribution is supported
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] in __hardening_min_versions
+      - ansible_facts['distribution_major_version'] | int >= __hardening_min_versions[ansible_facts['distribution']]
+    fail_msg: >-
+      {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }} is not supported.
+      The README lists the supported distributions.
+    quiet: true
+  tags: always
+
+- name: Load the variables of the distribution family
+  ansible.builtin.include_vars: "{{ ansible_facts['os_family'] }}.yml"
+  tags: always
+
+# These values are written into a shell profile, PAM, sudoers, logrotate, modprobe and sshd files.
+# \Z, because $ also matches before a final newline, which would start a new line in those files.
+- name: Check the form of the values that the role writes into files
+  ansible.builtin.assert:
+    that: item.value_list | map('string') | reject('match', item.pattern) | list | length == 0
+    fail_msg: >-
+      {{ item.name }} holds {{ item.value_list | map('string') | reject('match', item.pattern) | join(', ') }},
+      which is not {{ item.form }}.
+    quiet: true
+  loop:
+    - name: hardening_umask
+      value_list: ["{{ hardening_umask }}"]
+      pattern: '^0?[0-7]{3}\Z'
+      form: an octal umask such as 027
+    - name: hardening_su_group
+      value_list: ["{{ hardening_su_group }}"]
+      pattern: '^[A-Za-z_][A-Za-z0-9_.-]*\Z'
+      form: a group name
+    - name: hardening_sudo_log_file
+      value_list: ["{{ hardening_sudo_log_file }}"]
+      pattern: '^/[A-Za-z0-9_./-]+\Z'
+      form: an absolute path of letters, digits, dots, hyphens and underscores
+    - name: hardening_modules_disabled
+      value_list: "{{ hardening_modules_disabled }}"
+      pattern: '^[A-Za-z0-9_-]+\Z'
+      form: a list of kernel module names
+    - name: hardening_ssh_allow_users
+      value_list: "{{ hardening_ssh_allow_users }}"
+      pattern: '^[^\s"''\\#]+\Z'
+      form: a list of user name patterns without spaces, quotes, backslashes or #
+    - name: hardening_ssh_allow_groups
+      value_list: "{{ hardening_ssh_allow_groups }}"
+      pattern: '^[^\s"''\\#]+\Z'
+      form: a list of group name patterns without spaces, quotes, backslashes or #
+    - name: hardening_firewall_allowed_ports
+      value_list: "{{ hardening_firewall_allowed_ports }}"
+      pattern: '^[0-9]{1,5}(-[0-9]{1,5})?/(tcp|udp)\Z'
+      form: a list of ports such as 22/tcp or 8000-8100/udp
+    - name: hardening_firewall_ignored_ports
+      value_list: "{{ hardening_firewall_ignored_ports }}"
+      pattern: '^[0-9]{1,5}(-[0-9]{1,5})?/(tcp|udp)\Z'
+      form: a list of ports such as 123/udp or 8000-8100/udp
+  loop_control:
+    label: "{{ item.name }}"
+  tags: always
+
+- name: Check firewall port numbers and ranges
+  ansible.builtin.assert:
+    that:
+      - __hardening_port_bounds | first | int >= 1
+      - __hardening_port_bounds | last | int <= 65535
+      - __hardening_port_bounds | first | int <= __hardening_port_bounds | last | int
+    fail_msg: "Firewall port {{ item }} must use ports from 1 to 65535 in ascending order."
+    quiet: true
+  loop: "{{ hardening_firewall_allowed_ports + hardening_firewall_ignored_ports }}"
+  vars:
+    __hardening_port_bounds: "{{ item | string | split('/') | first | split('-') }}"
+  tags: always
+
+- name: Check that FIPS mode can be enabled on this host
+  ansible.builtin.assert:
+    that: __hardening_fips_supported
+    fail_msg: >-
+      The role enables FIPS mode with fips-mode-setup, which only RHEL 9 and its rebuilds and
+      Amazon Linux 2023 have, and never inside a container. RHEL 10 and Fedora enable FIPS mode
+      during the installation, and Ubuntu through Ubuntu Pro.
+    quiet: true
+  when:
+    - hardening_fips_enabled | bool
+    - not ansible_facts['fips']
+  tags: fips
+
+- name: Guard firewalld zone configuration
+  ansible.builtin.import_tasks: firewalld_preflight.yml
+  when:
+    - hardening_firewall_enabled | bool
+    - ansible_facts['os_family'] == 'RedHat'
+  tags: firewall
+
+- name: Refuse changes that would cut off this run or the traffic of the host
+  ansible.builtin.import_tasks: preflight.yml
+  when: hardening_safety_checks | bool
+
+# Also in check mode: a new host has no package index, and every package to install would then fail there.
+- name: Refresh the package index
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+  check_mode: false
+  when: ansible_facts['os_family'] == 'Debian'
+  tags: always
+
+- name: Remove insecure packages
+  ansible.builtin.import_tasks: packages.yml
+  when: hardening_packages_enabled | bool
+  tags: packages
+
+- name: Harden kernel parameters
+  ansible.builtin.import_tasks: sysctl.yml
+  when: hardening_sysctl_enabled | bool
+  tags: sysctl
+
+- name: Disable unused kernel modules
+  ansible.builtin.import_tasks: modules.yml
+  when: hardening_modules_enabled | bool
+  tags: modules
+
+- name: Disable core dumps
+  ansible.builtin.import_tasks: coredump.yml
+  when: hardening_coredump_enabled | bool
+  tags: coredump
+
+- name: Disable the reboot on Ctrl-Alt-Del
+  ansible.builtin.import_tasks: ctrl_alt_del.yml
+  when: hardening_ctrl_alt_del_enabled | bool
+  tags: ctrl_alt_del
+
+- name: Harden accounts and authentication
+  ansible.builtin.import_tasks: auth.yml
+  when: hardening_auth_enabled | bool
+  tags: auth
+
+- name: Harden sudo
+  ansible.builtin.import_tasks: sudo.yml
+  when: hardening_sudo_enabled | bool
+  tags: sudo
+
+- name: Set the login banners
+  ansible.builtin.import_tasks: banner.yml
+  when: hardening_banner_enabled | bool
+  tags: banner
+
+# A host in FIPS mode keeps the FIPS policy, which the FIPS area sets.
+- name: Harden the system-wide crypto policy
+  ansible.builtin.import_tasks: crypto.yml
+  when:
+    - hardening_crypto_enabled | bool
+    - ansible_facts['os_family'] == 'RedHat'
+    - not hardening_fips_enabled | bool
+    - not ansible_facts['fips']
+  tags: crypto
+
+- name: Enable FIPS mode
+  ansible.builtin.import_tasks: fips.yml
+  when:
+    - hardening_fips_enabled | bool
+    - not ansible_facts['fips']
+  tags: fips
+
+- name: Harden the SSH server
+  ansible.builtin.import_tasks: ssh.yml
+  when: hardening_ssh_enabled | bool
+  tags: ssh
+
+- name: Configure auditing
+  ansible.builtin.import_tasks: auditd.yml
+  when: hardening_auditd_enabled | bool
+  tags: auditd
+
+- name: Configure journald
+  ansible.builtin.import_tasks: journald.yml
+  when: hardening_journald_enabled | bool
+  tags: journald
+
+- name: Restrict file permissions
+  ansible.builtin.import_tasks: permissions.yml
+  when: hardening_permissions_enabled | bool
+  tags: permissions
+
+- name: Configure the firewall
+  ansible.builtin.import_tasks: firewall.yml
+  when: hardening_firewall_enabled | bool
+  tags: firewall
+
+- name: Install security updates automatically
+  ansible.builtin.import_tasks: updates.yml
+  when: hardening_updates_enabled | bool
+  tags: updates
+
+# Last, so the database records the files as the role leaves them.
+- name: Set up file integrity checking
+  ansible.builtin.import_tasks: aide.yml
+  when: hardening_aide_enabled | bool
+  tags: aide

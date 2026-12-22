@@ -1,0 +1,6 @@
+// Managed by Ansible: gh_26zl.linux_hardening
+Unattended-Upgrade::Origins-Pattern {
+{% for origin in __hardening_raspberry_pi_origins %}
+        "origin={{ origin }},codename=${distro_codename}";
+{% endfor %}
+};

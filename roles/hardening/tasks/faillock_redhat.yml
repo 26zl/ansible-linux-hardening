@@ -1,0 +1,79 @@
+---
+- name: Install authselect
+  ansible.builtin.package:
+    name: authselect
+    state: present
+  register: __hardening_authselect_install
+
+- name: Enable faillock with authselect
+  when:
+    - __hardening_faillock_missing.stdout_lines | length > 0
+    - not (ansible_check_mode and __hardening_authselect_install is changed)
+  block:
+    - name: Read the active authselect profile
+      ansible.builtin.command: authselect current --raw
+      register: __hardening_authselect
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # authselect would overwrite PAM files that were edited by hand, so it changes them only while its check passes;
+    # the check after the change then says what to do. Lines edited in its own files under /etc/authselect it writes
+    # again, which its check does not notice.
+    - name: Check whether the PAM files still match the authselect profile
+      ansible.builtin.command: authselect check
+      register: __hardening_authselect_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: __hardening_authselect.rc == 0
+
+    - name: Enable faillock in the authselect profile
+      ansible.builtin.command: authselect enable-feature with-faillock
+      changed_when: true
+      when: __hardening_authselect.rc == 0 and __hardening_authselect_check.rc == 0
+
+    # The cloud images of the version 9 distributions ship PAM files that authselect does not manage yet.
+    - name: Hand a PAM stack that nobody has edited over to authselect
+      when: __hardening_authselect.rc != 0
+      block:
+        # Prints one line for each file that differs from its package.
+        - name: Compare the PAM and name service files with their packages
+          ansible.builtin.command: rpm --verify pam glibc  # noqa: command-instead-of-module
+          register: __hardening_pam_verify
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        # On the version 10 family and Fedora, authselect owns these files as ghost files, which rpm does not verify.
+        - name: Read the packages that own the PAM and name service files
+          ansible.builtin.command:  # noqa: command-instead-of-module
+            argv: [rpm, -qf, --queryformat, '%{NAME}\n', /etc/pam.d/system-auth, /etc/pam.d/password-auth, /etc/nsswitch.conf]
+          register: __hardening_pam_owners
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        - name: Check whether the SSSD client is installed
+          ansible.builtin.stat:
+            path: /usr/lib64/security/pam_sss.so
+          register: __hardening_pam_sss
+
+        - name: List the authselect profiles
+          ansible.builtin.command: authselect list
+          register: __hardening_authselect_profiles
+          changed_when: false
+          check_mode: false
+
+        # sssd is the profile of a regular installation and serves local users as well; the others are for hosts without SSSD.
+        - name: Select an authselect profile with faillock
+          ansible.builtin.command: "authselect select {{ __hardening_authselect_profile }} with-faillock --force"
+          changed_when: true
+          vars:
+            __hardening_authselect_profile: >-
+              {{ 'sssd' if __hardening_pam_sss.stat.exists
+                 else 'local' if __hardening_authselect_profiles.stdout is search('(?m)^- local\b')
+                 else 'minimal' }}
+          when:
+            - __hardening_pam_owners.stdout_lines == ['pam', 'pam', 'glibc']
+            - __hardening_pam_verify.stdout is not search('(?m) /etc/(pam\.d/(system|password)-auth|nsswitch\.conf)$')

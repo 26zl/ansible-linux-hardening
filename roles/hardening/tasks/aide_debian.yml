@@ -1,0 +1,37 @@
+---
+# The recommended mail programs would pull in a mail server.
+- name: Install AIDE without its recommended packages
+  ansible.builtin.apt:
+    name:
+      - aide
+      - aide-common
+    install_recommends: false
+  register: __hardening_aide_install
+
+- name: Look for the timer of the daily AIDE check
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system/dailyaidecheck.timer
+  register: __hardening_aide_timer
+
+# Ubuntu 22.04 runs the daily check from /etc/cron.daily/aide instead.
+- name: Enable the daily AIDE check
+  ansible.builtin.systemd_service:
+    name: dailyaidecheck.timer
+    enabled: true
+    state: started
+  when: __hardening_aide_timer.stat.exists
+
+# Handlers of the other areas still write files, which the first check would then report.
+- name: Apply the changes of the other areas before the database is created
+  ansible.builtin.meta: flush_handlers
+
+- name: Look for the AIDE database
+  ansible.builtin.stat:
+    path: /var/lib/aide/aide.db
+  register: __hardening_aide_database
+
+# raw copies no module to the host, whose temporary files the database would hold and the first check report as removed.
+- name: Create the AIDE database
+  ansible.builtin.raw: aideinit --yes --force
+  changed_when: true
+  when: not __hardening_aide_database.stat.exists

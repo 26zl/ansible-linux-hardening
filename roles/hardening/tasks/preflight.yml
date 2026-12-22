@@ -1,0 +1,469 @@
+---
+# The checks of the login user turn become off with a task variable, because ansible_become set as a variable
+# beats the become keyword; the sources that beat a task variable, such as extra variables, fail this check.
+- name: Refuse ansible_become as an extra variable
+  ansible.builtin.assert:
+    that: not ansible_become | bool
+    fail_msg: >-
+      ansible_become is set as an extra variable or a parameter of the role, which would run the checks of the
+      login user of this run as root. Use --become, or become: true in the play, instead.
+    quiet: true
+  vars:
+    ansible_become: false
+  tags: always
+
+# SSH_CONNECTION exists only in a session opened by sshd, so printenv fails on other connections.
+- name: Read the SSH session of this run
+  ansible.builtin.command: printenv USER SSH_CONNECTION
+  become: false
+  vars:
+    ansible_become: false
+  register: __hardening_ssh_session
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: always
+
+- name: Read whether the host forwards packets
+  ansible.builtin.command: sysctl -e -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding
+  register: __hardening_forwarding_live
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  tags: always
+
+- name: Guard the SSH login of this run
+  when:
+    - hardening_ssh_enabled | bool
+    - __hardening_ssh_session.rc == 0
+  tags: ssh
+  vars:
+    __hardening_login_name: "{{ __hardening_ssh_session.stdout_lines[0] }}"
+    # A password given with --ask-pass is not visible to the role.
+    __hardening_login_password: >-
+      {{ ansible_password is defined or ansible_ssh_pass is defined or ansible_ssh_password is defined }}
+  block:
+    - name: Look for the public keys of the login user
+      ansible.builtin.stat:
+        path: ~/.ssh/authorized_keys
+      become: false
+      vars:
+        ansible_become: false
+      register: __hardening_login_keys
+
+    - name: Read where the SSH server takes public keys from
+      ansible.builtin.command: sshd -T
+      register: __hardening_sshd_keys
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Refuse to close root logins while logged in as root
+      ansible.builtin.assert:
+        that: >-
+          __hardening_login_name != 'root'
+          or hardening_ssh_permit_root_login == 'yes'
+          or (hardening_ssh_permit_root_login == 'prohibit-password' and not __hardening_login_password | bool)
+        fail_msg: >-
+          This run logs in as root over SSH{{ ' with a password' if __hardening_login_password | bool else '' }},
+          and hardening_ssh_permit_root_login is "{{ hardening_ssh_permit_root_login }}". Log in as another
+          user with sudo rights{{ ', or as root with a key' if __hardening_login_password | bool
+          else ', or set the variable to "prohibit-password"' }}.
+        quiet: true
+
+    - name: Refuse to disable password logins for a run that logs in with a password
+      ansible.builtin.assert:
+        that: hardening_ssh_password_authentication | bool or not __hardening_login_password | bool
+        fail_msg: >-
+          This run logs in with a password from the inventory, and hardening_ssh_password_authentication
+          is false. Log in with a key and remove the password from the inventory, or set the variable to true.
+        quiet: true
+
+    # sshd may also take keys from a command, from certificates or from other files, which the role does not read.
+    - name: Refuse to disable password logins for a user without public keys
+      ansible.builtin.assert:
+        that: >-
+          hardening_ssh_password_authentication | bool
+          or (__hardening_login_keys.stat.exists and __hardening_login_keys.stat.size > 0)
+          or __hardening_sshd_keys.stdout | lower is search('(?m)^(authorizedkeyscommand|trustedusercakeys) (?!none$)')
+          or __hardening_sshd_keys.stdout | lower
+             is search('(?m)^authorizedkeysfile (?![.]ssh/authorized_keys( [.]ssh/authorized_keys2)?$)')
+        fail_msg: >-
+          {{ __hardening_login_name }} has no ~/.ssh/authorized_keys, and hardening_ssh_password_authentication
+          is false. Install a public key first, or set the variable to true.
+        quiet: true
+
+    - name: Read the groups of the login user
+      ansible.builtin.command: id -Gn
+      become: false
+      vars:
+        ansible_become: false
+      register: __hardening_login_groups
+      changed_when: false
+      check_mode: false
+      when: hardening_ssh_allow_groups | length > 0
+
+    - name: Refuse SSH user and group lists that leave out the login user
+      ansible.builtin.assert:
+        that:
+          - >-
+            hardening_ssh_allow_users | length == 0
+            or __hardening_login_name is match(__hardening_ssh_user_regex)
+          - >-
+            hardening_ssh_allow_groups | length == 0
+            or __hardening_login_groups.stdout | split | select('match', __hardening_ssh_group_regex) | list | length > 0
+        fail_msg: >-
+          hardening_ssh_allow_users or hardening_ssh_allow_groups leaves out {{ __hardening_login_name }},
+          the login user of this run, who could then no longer log in over SSH. Add the user or one of its
+          groups to the list.
+        quiet: true
+
+- name: Guard the configuration of the SSH server
+  when: hardening_ssh_enabled | bool
+  tags: ssh
+  block:
+    - name: Read the main configuration of the SSH server
+      ansible.builtin.slurp:
+        src: /etc/ssh/sshd_config
+      register: __hardening_sshd_main
+      failed_when: false
+
+    # The settings of the drop-in are not allowed inside a Match block, and sshd would then not start again.
+    - name: Refuse an Include line of the SSH drop-ins below a Match block
+      ansible.builtin.assert:
+        that: not __hardening_include_in_match | bool
+        fail_msg: >-
+          /etc/ssh/sshd_config includes /etc/ssh/sshd_config.d/*.conf below a Match block, where the settings of
+          the role's drop-in are not allowed. Move the Include line above the first Match block.
+        quiet: true
+      vars:
+        __hardening_include_in_match: >-
+          {%- set state = namespace(match=false, found=false) -%}
+          {%- for line in (__hardening_sshd_main.content | default('') | b64decode).splitlines() -%}
+          {%-   if line is match('(?i)\s*match\s') -%}
+          {%-     set state.match = true -%}
+          {%-   elif state.match and line is match('(?i)\s*include\s+/etc/ssh/sshd_config[.]d/[*][.]conf') -%}
+          {%-     set state.found = true -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ state.found }}
+
+# Both files are on the local disk of every node, also while the cluster file system is not mounted.
+- name: Guard the SSH logins between the nodes of a Proxmox VE cluster
+  when: hardening_ssh_enabled | bool
+  tags: ssh
+  vars:
+    __hardening_pve_cluster: "{{ __hardening_pve_files.results | selectattr('stat.exists') | list | length == 2 }}"
+  block:
+    - name: Check whether the host is a node of a Proxmox VE cluster
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/corosync/corosync.conf
+        - /usr/bin/pvecm
+      register: __hardening_pve_files
+
+    - name: Read the groups of root
+      ansible.builtin.command: id -Gn root
+      register: __hardening_root_groups
+      changed_when: false
+      check_mode: false
+      when:
+        - __hardening_pve_cluster | bool
+        - hardening_ssh_allow_groups | length > 0
+
+    # The nodes log in to each other as root with keys, and a live migration carries the guest through a socket
+    # that SSH forwards (ssh -L).
+    - name: Refuse SSH settings that would break a Proxmox VE cluster
+      ansible.builtin.assert:
+        that:
+          - hardening_ssh_permit_root_login in ['yes', 'prohibit-password']
+          - hardening_ssh_allow_tcp_forwarding | bool
+          - hardening_ssh_allow_users | length == 0 or 'root' is match(__hardening_ssh_user_regex)
+          - >-
+            hardening_ssh_allow_groups | length == 0
+            or __hardening_root_groups.stdout | split | select('match', __hardening_ssh_group_regex) | list | length > 0
+        fail_msg: >-
+          This host is a node of a Proxmox VE cluster, whose nodes log in to each other as root with keys and
+          migrate running guests through sockets that SSH forwards. Set hardening_ssh_permit_root_login to
+          "prohibit-password" and hardening_ssh_allow_tcp_forwarding to true, and let root in through
+          hardening_ssh_allow_users and hardening_ssh_allow_groups when you set them.
+        quiet: true
+      when: __hardening_pve_cluster | bool
+
+- name: Refuse to enable a firewall that blocks the SSH port of this run
+  ansible.builtin.assert:
+    that: __hardening_ssh_port_allowed | bool
+    fail_msg: >-
+      This run reaches the host on SSH port {{ __hardening_ssh_port }}, and
+      hardening_firewall_allowed_ports does not list {{ __hardening_ssh_port }}/tcp.
+    quiet: true
+  vars:
+    __hardening_ssh_port: "{{ __hardening_ssh_session.stdout_lines[1] | split | last }}"
+    __hardening_ssh_port_allowed: >-
+      {%- set check = namespace(allowed=false) -%}
+      {%- for entry in hardening_firewall_allowed_ports if entry is search('/tcp$') -%}
+      {%-   set bounds = (entry.split('/') | first).split('-') -%}
+      {%-   if bounds | first | int <= __hardening_ssh_port | int and __hardening_ssh_port | int <= bounds | last | int -%}
+      {%-     set check.allowed = true -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ check.allowed }}
+  when:
+    - hardening_firewall_enabled | bool
+    - __hardening_ssh_session.rc == 0
+  tags: firewall
+
+# A firewall that blocks incoming connections already keeps doing so, and the role only adds the listed ports: to a
+# running firewalld without a reload, which would drop the rules that other tools added at runtime, and to ufw, whose
+# reload loads its own rules again.
+- name: Guard the services of the host against the firewall
+  when: hardening_firewall_enabled | bool
+  tags: firewall
+  vars:
+    __hardening_firewall_blocking: >-
+      {{ (__hardening_firewall_state.stdout is search('(?m)^Status: active$')
+          and __hardening_firewall_state.stdout is search('Default: (deny|reject) [(]incoming[)]'))
+         if ansible_facts['os_family'] == 'Debian'
+         else __hardening_firewall_state.stdout | trim == 'active' }}
+  block:
+    - name: Read whether the firewall blocks incoming connections already
+      ansible.builtin.command: "{{ 'ufw status verbose' if ansible_facts['os_family'] == 'Debian' else 'systemctl is-active firewalld' }}"
+      register: __hardening_firewall_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # With br_netfilter, bridged traffic such as that of the guests of a Proxmox VE node passes the firewall too.
+    - name: Read whether the firewall sees bridged traffic
+      ansible.builtin.command: sysctl -e -n net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
+      register: __hardening_bridge_filtering
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not __hardening_firewall_blocking | bool
+
+    - name: Refuse to enable a firewall that drops the packets this host forwards
+      ansible.builtin.assert:
+        that: >-
+          not (hardening_ip_forwarding | bool
+               or (not __hardening_container
+                   and ('1' in __hardening_forwarding_live.stdout_lines
+                        or '1' in __hardening_bridge_filtering.stdout_lines)))
+        fail_msg: >-
+          This host forwards packets or bridges them through its firewall, as routers, container hosts and
+          Proxmox VE nodes do, and the firewall that the role would enable filters them as well: ufw drops
+          them, and firewalld forwards only what its zones and policies allow. Enable the firewall yourself
+          with rules for the forwarded traffic, and run the role again, or set hardening_firewall_enabled to
+          false.
+        quiet: true
+      when: not __hardening_firewall_blocking | bool
+
+    - name: Read the ports that services of the host listen on
+      ansible.builtin.command: ss -Htulnp
+      register: __hardening_listeners
+      changed_when: false
+      check_mode: false
+      when: not __hardening_firewall_blocking | bool
+
+    # firewalld also lets in the services of its default zone; exit 3 means it is not installed yet.
+    - name: Read the ports that the default zone of firewalld opens
+      ansible.builtin.shell: |
+        command -v firewall-offline-cmd > /dev/null || exit 3
+        echo "ports: $(firewall-offline-cmd --list-ports)"
+        for service in $(firewall-offline-cmd --list-services); do
+            firewall-offline-cmd --info-service="$service"
+        done
+      register: __hardening_firewalld_zone
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - ansible_facts['os_family'] == 'RedHat'
+        - not __hardening_firewall_blocking | bool
+
+    - name: Refuse to enable a firewall that blocks a listening service
+      ansible.builtin.assert:
+        that: __hardening_blocked_ports | length == 0
+        fail_msg: >-
+          The firewall would block {{ __hardening_blocked_ports }}, where services of this host listen.
+          Add the ports that must stay reachable to hardening_firewall_allowed_ports, and those that the
+          firewall may block to hardening_firewall_ignored_ports, and run the role again.
+        quiet: true
+      when: not __hardening_firewall_blocking | bool
+      vars:
+        __hardening_blocked_ports: >-
+          {%- set nfs_server = __hardening_listeners.stdout is search('(?m)^tcp(\s+\S+){3}\s+\S*:2049\s') -%}
+          {%- set ignored_sockets = ['68/udp', '546/udp', '5353/udp', '5355/tcp', '5355/udp']
+                + ([] if nfs_server else ['111/tcp', '111/udp']) -%}
+          {%- set zone_ports = [] if ansible_facts['os_family'] != 'RedHat'
+                else ((__hardening_firewalld_zone.stdout | regex_findall('(?m)^ *ports:(.*)$') | join(' ') | split)
+                      if __hardening_firewalld_zone.rc == 0
+                      else ['22/tcp', '546/udp'] + ([] if ansible_facts['distribution'] in ['Fedora', 'Amazon'] else ['9090/tcp'])) -%}
+          {%- set result = namespace(blocked=[]) -%}
+          {%- set check = namespace(allowed=false) -%}
+          {%- for fields in __hardening_listeners.stdout_lines | map('split') if fields | length > 4 and fields[0] in ['tcp', 'udp'] -%}
+          {%-   set port = fields[4].split(':') | last -%}
+          {%-   set address = fields[4][:-(port | length + 1)] -%}
+          {%-   set processes = fields[6:] | join(' ') -%}
+          {%-   set ignored = address is match('127[.]|\[::1\]|\[::ffff:127[.]') or '%lo' in address
+                  or (port ~ '/' ~ fields[0]) in ignored_sockets
+                  or (fields[0] == 'udp' and port | int > 1023 and processes is search('"systemd-timesyn(cd)?"'))
+                  or (port not in ['67', '547']
+                      and processes is search('"(dhclient|dhcpcd|NetworkManager|systemd-network)"')) -%}
+          {%-   if not ignored -%}
+          {%-     set check.allowed = false -%}
+          {%-     for entry in hardening_firewall_allowed_ports + hardening_firewall_ignored_ports + zone_ports
+                    if entry.split('/') | last == fields[0] -%}
+          {%-       set bounds = (entry.split('/') | first).split('-') -%}
+          {%-       if bounds | first | int <= port | int and port | int <= bounds | last | int -%}
+          {%-         set check.allowed = true -%}
+          {%-       endif -%}
+          {%-     endfor -%}
+          {%-     if not check.allowed -%}
+          {%-       set result.blocked = result.blocked + [port ~ '/' ~ fields[0]] -%}
+          {%-     endif -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ result.blocked | unique | join(', ') }}
+
+- name: Guard the SSH login of this run against FIPS mode
+  when:
+    - hardening_fips_enabled | bool
+    - not ansible_facts['fips']
+    - __hardening_ssh_session.rc == 0
+  tags: fips
+  block:
+    - name: Read the public keys of the login user
+      ansible.builtin.slurp:
+        src: ~/.ssh/authorized_keys
+      become: false
+      vars:
+        ansible_become: false
+      register: __hardening_login_key_list
+      failed_when: false
+
+    # Comment lines do not count, and options may come before the key type.
+    - name: Refuse to enable FIPS mode for a login user without an RSA or ECDSA key
+      ansible.builtin.assert:
+        that: >-
+          __hardening_login_key_list.content | default('') | b64decode
+          is search('(?m)^(?!\s*#)(.*\s)?(ssh-rsa|ecdsa-sha2-nistp(256|384|521))\s+AAAA')
+        fail_msg: >-
+          FIPS mode accepts only RSA and ECDSA keys for SSH logins, and the ~/.ssh/authorized_keys of
+          {{ __hardening_ssh_session.stdout_lines[0] }} holds neither. Add such a key, log in with it,
+          and run the role again. If the keys of this host are kept elsewhere, set
+          hardening_safety_checks to false.
+        quiet: true
+
+- name: Refuse to turn off packet forwarding that is in use
+  ansible.builtin.assert:
+    that: "'1' not in __hardening_forwarding_live.stdout_lines"
+    fail_msg: >-
+      This host forwards packets, which routers, VPN gateways and container hosts depend on.
+      Set hardening_ip_forwarding to true to keep that, or turn forwarding off on the host
+      before the run.
+    quiet: true
+  when:
+    - hardening_sysctl_enabled | bool
+    - not hardening_ip_forwarding | bool
+    - not __hardening_container
+  tags: sysctl
+
+# A container sees the modules of its host, and its own modprobe files reach no kernel.
+- name: Guard the kernel modules that the host has loaded
+  when:
+    - hardening_modules_enabled | bool
+    - not __hardening_container
+  tags: modules
+  block:
+    - name: Read the loaded kernel modules
+      ansible.builtin.slurp:
+        src: /proc/modules
+      register: __hardening_modules_loaded
+      failed_when: false
+
+    - name: Read the kernel modules that the role blocks already
+      ansible.builtin.slurp:
+        src: /etc/modprobe.d/hardening.conf
+      register: __hardening_modules_blocked
+      failed_when: false
+
+    # The kernel writes - as _ in module names. A module that the role blocks already is left out, because it stays
+    # loaded until the next boot and the run changes nothing about it.
+    - name: Refuse to block a kernel module that is loaded
+      ansible.builtin.assert:
+        that: __hardening_modules_in_use | length == 0
+        fail_msg: >-
+          The kernel has these modules loaded: {{ __hardening_modules_in_use }}. The host may use them, and a
+          blocked module is gone after the next boot: a disk on USB needs usb-storage, for one. Take the
+          modules that the host needs out of hardening_modules_disabled, unload the others with modprobe -r,
+          and run the role again.
+        quiet: true
+      vars:
+        __hardening_modules_live: >-
+          {{ (__hardening_modules_loaded.content | default('') | b64decode).splitlines()
+             | map('split') | map('first') | list }}
+        __hardening_modules_done: >-
+          {{ __hardening_modules_blocked.content | default('') | b64decode
+             | regex_findall('(?m)^install\s+(\S+)\s') | map('replace', '-', '_') | list }}
+        __hardening_modules_in_use: >-
+          {%- set result = namespace(modules=[]) -%}
+          {%- for module in hardening_modules_disabled -%}
+          {%-   set name = module | replace('-', '_') -%}
+          {%-   if name in __hardening_modules_live and name not in __hardening_modules_done -%}
+          {%-     set result.modules = result.modules + [module] -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ result.modules | join(', ') }}
+
+- name: Guard the privilege escalation of this run
+  when:
+    - hardening_auth_enabled | bool
+    - hardening_su_restrict | bool
+  tags: auth
+  block:
+    - name: Read the login user of this run
+      ansible.builtin.command: id -un
+      become: false
+      vars:
+        ansible_become: false
+      register: __hardening_login_user
+      changed_when: false
+      check_mode: false
+
+    - name: Check whether privileges are raised with sudo
+      ansible.builtin.command: printenv SUDO_USER
+      register: __hardening_sudo_session
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Refuse to restrict su while this run depends on it
+      ansible.builtin.assert:
+        that: __hardening_login_user.stdout == 'root' or __hardening_sudo_session.rc == 0
+        fail_msg: >-
+          This run does not become root with sudo, and hardening_su_restrict would close su to
+          {{ __hardening_login_user.stdout }}. Use sudo, or set hardening_su_restrict to false.
+        quiet: true
+
+# The web interface of Proxmox VE runs as www-data and reads the task list, which root's tools write with mode 0644
+# less the umask. A qm or pct command in a session whose umask hides files from others would leave it unreadable.
+- name: Guard the task list of Proxmox VE against the umask
+  when: hardening_auth_enabled | bool
+  tags: auth
+  block:
+    - name: Check whether the host runs Proxmox VE
+      ansible.builtin.stat:
+        path: /usr/bin/pveproxy
+      register: __hardening_pveproxy
+
+    - name: Refuse a umask that hides the task list of Proxmox VE from its web interface
+      ansible.builtin.assert:
+        that: (hardening_umask | string)[-1] | int < 4
+        fail_msg: >-
+          This host runs Proxmox VE, whose web interface reads the task list as www-data. Root's tools write it with
+          mode 0644 less the umask, so under umask {{ hardening_umask }} a qm or pct command would leave it unreadable
+          there. Set hardening_umask to "022" on this host.
+        quiet: true
+      when: __hardening_pveproxy.stat.exists

@@ -1,0 +1,24 @@
+---
+argument_specs:
+  main:
+    short_description: Score a host with Lynis and kernel-hardening-checker
+    description:
+      - Downloads Lynis and kernel-hardening-checker to a temporary directory on the host, runs them and prints a summary.
+      - Changes nothing on the host apart from the Lynis log and report in /var/log, and installs tar where it is missing.
+      - The defaults are in C(defaults/main.yml).
+    options:
+      audit_lynis_url:
+        type: str
+        description: Where the host downloads the Lynis release from. Point it at a mirror when the host has no internet access.
+      audit_lynis_checksum:
+        type: str
+        description: Checksum of the Lynis release, as V(sha256:<digest>).
+      audit_kernel_checker_enabled:
+        type: bool
+        description: Also check the kernel parameters with kernel-hardening-checker.
+      audit_kernel_checker_url:
+        type: str
+        description: Where the host downloads the kernel-hardening-checker release from.
+      audit_kernel_checker_checksum:
+        type: str
+        description: Checksum of the kernel-hardening-checker release, as V(sha256:<digest>).

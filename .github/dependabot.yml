@@ -1,0 +1,14 @@
+---
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: pip
+    directory: /.github
+    # The lock under minimum/ holds the oldest ansible-core that the collection supports, for its own CI job.
+    exclude-paths: ["minimum/**"]
+    schedule:
+      interval: weekly

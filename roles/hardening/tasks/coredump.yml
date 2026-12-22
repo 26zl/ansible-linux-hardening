@@ -1,0 +1,62 @@
+---
+- name: Forbid core dumps through resource limits
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible: gh_26zl.linux_hardening
+      * hard core 0
+    dest: /etc/security/limits.d/hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Create the systemd-coredump drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/coredump.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: __hardening_coredump_dir
+
+- name: Stop systemd-coredump from storing core dumps
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible: gh_26zl.linux_hardening
+      [Coredump]
+      Storage=none
+      ProcessSizeMax=0
+    dest: /etc/systemd/coredump.conf.d/hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: not (ansible_check_mode and __hardening_coredump_dir is changed)
+
+# The crash reporter of Ubuntu takes core dumps through a pipe, which no limit stops, and sets fs.suid_dumpable to 2 at every boot.
+- name: Check whether apport is installed
+  ansible.builtin.stat:
+    path: /usr/share/apport/apport
+  register: __hardening_apport
+
+- name: Turn apport off
+  ansible.builtin.lineinfile:
+    path: /etc/default/apport
+    regexp: "^enabled="
+    line: enabled=0
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  when: __hardening_apport.stat.exists
+
+# Stopped before it is masked: only the stop command of the unit gives the kernel its own core dump settings back.
+- name: Stop apport
+  ansible.builtin.systemd_service:
+    name: apport.service
+    state: stopped
+  when: __hardening_apport.stat.exists
+
+- name: Mask apport
+  ansible.builtin.systemd_service:
+    name: apport.service
+    masked: true
+  when: __hardening_apport.stat.exists

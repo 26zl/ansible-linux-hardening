@@ -1,0 +1,10 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+umask {{ hardening_umask }}
+{% if hardening_shell_timeout | int > 0 %}
+# Assigning to a read-only variable aborts a POSIX shell, so the assignment is probed in a subshell.
+if (TMOUT={{ hardening_shell_timeout }}) 2>/dev/null; then
+    TMOUT={{ hardening_shell_timeout }}
+    readonly TMOUT
+    export TMOUT
+fi
+{% endif %}

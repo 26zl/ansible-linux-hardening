@@ -1,0 +1,314 @@
+---
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      public: ${{ steps.visibility.outputs.public }}
+    steps:
+      # The Molecule jobs run for every event in a public repository. A private repository or fork pays for their
+      # minutes, so there they run only when the workflow is started by hand.
+      - name: Read whether the repository is public
+        id: visibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "public=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.visibility == "public"')" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the tools
+        run: python -m pip install --require-hashes --requirement .github/requirements.txt
+
+      - name: Run yamllint
+        run: yamllint .
+
+      - name: Run ansible-lint
+        run: ansible-lint
+
+      - name: Run shellcheck
+        run: shellcheck tests/*.sh
+
+      - name: Run the unit tests of the role's scripts
+        run: python -m unittest discover --start-directory tests
+
+      - name: Check the playbooks of the checkout
+        run: ansible-playbook --syntax-check playbooks/harden.yml playbooks/audit.yml tests/safety.yml
+
+      - name: Build and install the collection
+        run: |
+          ansible-galaxy collection build --output-path "$RUNNER_TEMP"
+          ansible-galaxy collection install "$RUNNER_TEMP"/gh_26zl-linux_hardening-*.tar.gz
+
+      - name: Check the playbooks of the installed collection
+        working-directory: ${{ runner.temp }}
+        run: >-
+          ansible-playbook --syntax-check
+          gh_26zl.linux_hardening.harden
+          gh_26zl.linux_hardening.audit
+
+  molecule:
+    name: Molecule (${{ matrix.host }}, ${{ matrix.profile }})
+    needs: lint
+    if: needs.lint.outputs.public == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - recommended
+        host:
+          - debian12
+          - debian13
+          - raspios13
+          - raspios13-32
+          - ubuntu2204
+          - ubuntu2404
+          - ubuntu2604
+          - rocky9
+          - rocky10
+          - alma9
+          - alma10
+          - centos9
+          - centos10
+          - oracle9
+          - oracle10
+          - amazon2023
+          - fedora44
+          - fedora45
+        # The other profiles on one host of each kind of package manager, crypto policy and AIDE setup.
+        include:
+          - profile: basic
+            host: debian13
+          - profile: basic
+            host: rocky9
+          - profile: extreme
+            host: debian12
+          - profile: extreme
+            host: raspios13-32
+          - profile: extreme
+            host: ubuntu2204
+          - profile: extreme
+            host: rocky9
+          - profile: extreme
+            host: centos10
+          - profile: extreme
+            host: oracle9
+          - profile: extreme
+            host: amazon2023
+          - profile: extreme
+            host: fedora45
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the tools
+        run: python -m pip install --require-hashes --requirement .github/requirements.txt
+
+      # The profile also confines unix_chkpwd in the rootless containers, where PAM then cannot read an /etc/shadow with mode 0000.
+      - name: Let AppArmor allow unix_chkpwd in the containers to read /etc/shadow
+        run: |
+          echo 'capability dac_override,' | sudo tee /etc/apparmor.d/local/unix-chkpwd
+          sudo apparmor_parser --replace /etc/apparmor.d/unix-chkpwd
+
+      - name: Run Molecule
+        run: molecule test
+        env:
+          MOLECULE_LIMIT: hardening-${{ matrix.host }}
+          HARDENING_PROFILE: ${{ matrix.profile }}
+          ANSIBLE_FORCE_COLOR: "1"
+          PY_COLORS: "1"
+
+  minimum:
+    name: Molecule on ansible-core 2.16 (${{ matrix.host }}, ${{ matrix.profile }})
+    needs: lint
+    if: needs.lint.outputs.public == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: debian12
+            profile: recommended
+          - host: rocky9
+            profile: extreme
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ansible-core 2.16 runs on Python 3.12 at most.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the tools
+        run: python -m pip install --require-hashes --requirement .github/minimum/requirements.txt
+
+      # The profile also confines unix_chkpwd in the rootless containers, where PAM then cannot read an /etc/shadow with mode 0000.
+      - name: Let AppArmor allow unix_chkpwd in the containers to read /etc/shadow
+        run: |
+          echo 'capability dac_override,' | sudo tee /etc/apparmor.d/local/unix-chkpwd
+          sudo apparmor_parser --replace /etc/apparmor.d/unix-chkpwd
+
+      - name: Run Molecule
+        run: molecule test
+        env:
+          MOLECULE_LIMIT: hardening-${{ matrix.host }}
+          HARDENING_PROFILE: ${{ matrix.profile }}
+          ANSIBLE_FORCE_COLOR: "1"
+          PY_COLORS: "1"
+
+  vm:
+    name: KVM (${{ matrix.host }})
+    needs: lint
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.lint.outputs.public == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: debian13
+            image: https://cloud.debian.org/images/cloud/trixie/20261130-2678/debian-13-genericcloud-amd64-20261130-2678.qcow2
+            checksum_tool: sha512sum
+            checksum: f5bb8e84eb2b99de53f38b2cfaad68364bdcebace3007235c367678f03b628d18b09fc20ee214c25c85a6f3e6eb4cdb68fce9978337e8939ca1f35d76ecf8407
+            audit_immutable: false
+          - host: rocky9
+            image: https://download.rockylinux.org/pub/rocky/9.9/images/x86_64/Rocky-9-GenericCloud-Base-9.9-20261112.0.x86_64.qcow2
+            checksum_tool: sha256sum
+            checksum: 4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e
+            audit_immutable: true
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the VM test tools on the runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xorriso
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm
+          test -w /dev/kvm
+          python -m pip install --require-hashes --requirement .github/requirements.txt
+
+      - name: Download and check the cloud image
+        env:
+          IMAGE_URL: ${{ matrix.image }}
+          CHECKSUM_TOOL: ${{ matrix.checksum_tool }}
+          IMAGE_CHECKSUM: ${{ matrix.checksum }}
+        run: |
+          image="$RUNNER_TEMP/guest.qcow2"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --retry 3 --max-time 600 --output "$image" "$IMAGE_URL"
+          printf '%s  %s\n' "$IMAGE_CHECKSUM" "$image" | "$CHECKSUM_TOOL" --check --strict
+
+      - name: Run the extreme profile in a throwaway guest
+        env:
+          AUDIT_IMMUTABLE: ${{ matrix.audit_immutable }}
+        run: tests/vm.sh "$RUNNER_TEMP/guest.qcow2" -e hardening_profile=extreme -e "hardening_auditd_immutable=$AUDIT_IMMUTABLE"
+
+  release-artifact:
+    name: Build verified release artifact
+    needs: [lint, molecule, minimum, vm]
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the tagged revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Install the tools
+        run: python -m pip install --require-hashes --requirement .github/requirements.txt
+
+      - name: Validate the version and build from the tagged source
+        run: |
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "The release tag must point to a commit on main" >&2
+            exit 1
+          fi
+          version=$(python -c 'import yaml; print(yaml.safe_load(open("galaxy.yml"))["version"])')
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "The release tag must match the version in galaxy.yml" >&2
+            exit 1
+          fi
+          escaped_version=${version//./[.]}
+          if ! grep -Eq "^## $escaped_version \([0-9]{4}-[0-9]{2}-[0-9]{2}\)$" CHANGELOG.md; then
+            echo "Add a dated changelog entry for $version before tagging the release" >&2
+            exit 1
+          fi
+
+          source_dir="$RUNNER_TEMP/release-source"
+          release_dir="$RUNNER_TEMP/release"
+          mkdir "$source_dir" "$release_dir"
+          git archive HEAD | tar -x -C "$source_dir"
+          ansible-galaxy collection build "$source_dir" --output-path "$release_dir"
+          git rev-parse HEAD > "$release_dir/COMMIT"
+
+      - name: Check and hash the exact collection tarball
+        working-directory: ${{ runner.temp }}/release
+        env:
+          ANSIBLE_COLLECTIONS_PATH: ${{ runner.temp }}/release-collections
+        run: |
+          ansible-galaxy collection install ./gh_26zl-linux_hardening-*.tar.gz
+          ansible-playbook --syntax-check gh_26zl.linux_hardening.harden gh_26zl.linux_hardening.audit
+          sha256sum gh_26zl-linux_hardening-*.tar.gz > SHA256SUMS
+
+      - name: Upload the verified release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-hardening-${{ github.ref_name }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error

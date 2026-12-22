@@ -1,0 +1,51 @@
+---
+- name: Install sudo
+  ansible.builtin.package:
+    name: sudo
+    state: present
+  register: __hardening_sudo_install
+
+- name: Configure sudo
+  when: not (ansible_check_mode and __hardening_sudo_install is changed)
+  vars:
+    # sudo-rs, the default sudo of Ubuntu 26.04, logs to syslog only and rejects the logfile setting.
+    __hardening_sudo_rs: "{{ 'sudo-rs' in __hardening_sudo_version.stdout }}"
+  block:
+    - name: Read which sudo implementation is installed
+      ansible.builtin.command: sudo --version
+      register: __hardening_sudo_version
+      changed_when: false
+      check_mode: false
+
+    - name: Run sudo commands in a pseudo terminal and log them
+      ansible.builtin.template:
+        src: sudoers.j2
+        dest: /etc/sudoers.d/hardening
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+
+    - name: Check whether logrotate is installed
+      ansible.builtin.stat:
+        path: /etc/logrotate.d
+      register: __hardening_logrotate
+
+    - name: Rotate the sudo log
+      ansible.builtin.copy:
+        content: |
+          # Managed by Ansible: gh_26zl.linux_hardening
+          {{ hardening_sudo_log_file }} {
+              monthly
+              rotate 12
+              compress
+              missingok
+              notifempty
+          }
+        dest: /etc/logrotate.d/hardening-sudo
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - __hardening_logrotate.stat.exists
+        - not __hardening_sudo_rs

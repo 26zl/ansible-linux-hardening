@@ -1,0 +1,19 @@
+---
+- name: Read the Match blocks of the SSH server configuration
+  ansible.builtin.script:
+    cmd: >-
+      sshd_match_overrides.py
+      {% for key, value in __hardening_sshd_expected.items() %}{{ (key ~ '=' ~ value) | quote }} {% endfor %}
+    executable: "{{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
+  register: __hardening_sshd_match
+  changed_when: false
+  check_mode: false
+
+- name: Verify that no Match block loosens the hardening settings
+  ansible.builtin.assert:
+    that: __hardening_sshd_match.stdout_lines | length == 0
+    fail_msg: >-
+      Match blocks of the SSH server configuration loosen the hardening settings for some connections:
+      {{ __hardening_sshd_match.stdout_lines | join('; ') }}. Remove these lines, or set
+      hardening_ssh_match_overrides_allowed to true to keep them.
+    quiet: true

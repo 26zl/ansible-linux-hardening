@@ -1,0 +1,387 @@
+---
+# Runs the role in check mode, so it changes nothing, with settings that a safety check must refuse
+# on each host, and fails when a check lets them through or another check stops the run first. A
+# case that does not apply to a host is skipped, such as the one for Proxmox VE clusters on a host
+# that is not a node of one, so the play can run against any host the role supports.
+#
+# Usage, from the root of a checkout, whose ansible.cfg finds the role:
+#   ansible-playbook -i <inventory> tests/safety.yml [--limit <hosts>]
+# With the ansible.cfg of another directory, set ANSIBLE_ROLES_PATH=<checkout>/roles as well.
+- name: Test the safety checks
+  hosts: "{{ hardening_hosts | default('all') }}"
+  become: true
+  gather_facts: true
+  # Forced, so that a case that no check refuses still changes nothing.
+  check_mode: true
+  vars:
+    safety_container: >-
+      {{ ansible_facts['virtualization_role'] == 'guest'
+         and ansible_facts['virtualization_type'] in ['container', 'containerd', 'docker', 'lxc', 'openvz', 'podman', 'systemd-nspawn'] }}
+    safety_login_user: "{{ safety_session.stdout_lines[0] | default('') }}"
+    safety_over_ssh: "{{ safety_session.rc == 0 }}"
+    safety_ssh_port: "{{ (safety_session.stdout_lines[1] | default('- - - 22')).split() | last }}"
+    safety_forwarding: "{{ '1' in safety_forwarding_live.stdout_lines }}"
+    safety_bridging: "{{ '1' in safety_bridging_live.stdout_lines }}"
+    safety_firewall_blocking: >-
+      {{ (safety_firewall_state.stdout is search('(?m)^Status: active$')
+          and safety_firewall_state.stdout is search('Default: (deny|reject) [(]incoming[)]'))
+         if ansible_facts['os_family'] == 'Debian'
+         else safety_firewall_state.stdout | trim == 'active' }}
+    safety_pve_cluster: "{{ safety_pve_files.results | selectattr('stat.exists') | list | length == 2 }}"
+    safety_pve_host: "{{ safety_pveproxy.stat.exists }}"
+    # A loaded module that the role does not block already.
+    safety_blocked_modules: >-
+      {{ safety_modules_blocked.content | default('') | b64decode
+         | regex_findall('(?m)^install\s+(\S+)\s') | map('replace', '-', '_') | list }}
+    safety_loaded_module: >-
+      {{ (safety_modules_loaded.content | default('') | b64decode).splitlines() | map('split') | map('first')
+         | reject('in', safety_blocked_modules) | first | default('') }}
+    # Recorded by each case that ran: the check it expects and where the run stopped.
+    safety_results: []
+  tasks:
+    - name: Read the SSH session of this run
+      ansible.builtin.command: printenv USER SSH_CONNECTION
+      become: false
+      vars:
+        ansible_become: false
+      register: safety_session
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read whether the host forwards packets
+      ansible.builtin.command: sysctl -e -n net.ipv4.ip_forward net.ipv6.conf.all.forwarding
+      register: safety_forwarding_live
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read whether the firewall sees bridged traffic
+      ansible.builtin.command: sysctl -e -n net.bridge.bridge-nf-call-iptables net.bridge.bridge-nf-call-ip6tables
+      register: safety_bridging_live
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read whether the firewall blocks incoming connections already
+      ansible.builtin.command: "{{ 'ufw status verbose' if ansible_facts['os_family'] == 'Debian' else 'systemctl is-active firewalld' }}"
+      register: safety_firewall_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the loaded kernel modules
+      ansible.builtin.slurp:
+        src: /proc/modules
+      register: safety_modules_loaded
+      failed_when: false
+
+    - name: Read the kernel modules that the role blocks already
+      ansible.builtin.slurp:
+        src: /etc/modprobe.d/hardening.conf
+      register: safety_modules_blocked
+      failed_when: false
+
+    - name: Check whether the host is a node of a Proxmox VE cluster
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /etc/corosync/corosync.conf
+        - /usr/bin/pvecm
+      register: safety_pve_files
+
+    - name: Check whether the host runs Proxmox VE
+      ansible.builtin.stat:
+        path: /usr/bin/pveproxy
+      register: safety_pveproxy
+
+    # Each case switches off the areas whose checks could stop the run before the check of the case.
+    - name: Block a loaded kernel module
+      when:
+        - not safety_container | bool
+        - safety_loaded_module | length > 0
+      vars:
+        safety_case: a loaded kernel module
+        safety_expected: Refuse to block a kernel module that is loaded
+      block:
+        - name: Run the role with a loaded module on the block list
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_modules_disabled:
+              - "{{ safety_loaded_module }}"
+            hardening_ssh_enabled: false
+            hardening_sysctl_enabled: false
+            hardening_auth_enabled: false
+            hardening_firewall_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Turn off packet forwarding that is in use
+      when:
+        - not safety_container | bool
+        - safety_forwarding | bool
+      vars:
+        safety_case: forwarding that is in use
+        safety_expected: Refuse to turn off packet forwarding that is in use
+      block:
+        - name: Run the role with forwarding off
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_ip_forwarding: false
+            hardening_ssh_enabled: false
+            hardening_modules_enabled: false
+            hardening_auth_enabled: false
+            hardening_firewall_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    # A run that logs in as root would stop at its own login first, so it shuts the nodes out through
+    # the forwarding instead.
+    - name: Shut the other nodes of a Proxmox VE cluster out
+      when: safety_pve_cluster | bool
+      vars:
+        safety_case: the SSH logins of a Proxmox VE cluster
+        safety_expected: Refuse SSH settings that would break a Proxmox VE cluster
+      block:
+        - name: Run the role with SSH settings that shut out the other nodes
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_ssh_enabled: true
+            hardening_ssh_permit_root_login: "{{ 'prohibit-password' if safety_login_user == 'root' else 'no' }}"
+            hardening_ssh_allow_tcp_forwarding: "{{ safety_login_user != 'root' }}"
+            hardening_ssh_password_authentication: true
+            hardening_ssh_allow_users: []
+            hardening_ssh_allow_groups: []
+            hardening_sysctl_enabled: false
+            hardening_modules_enabled: false
+            hardening_auth_enabled: false
+            hardening_firewall_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Close root logins to a run that logs in as root
+      when:
+        - safety_over_ssh | bool
+        - safety_login_user == 'root'
+      vars:
+        safety_case: a run that logs in as root
+        safety_expected: Refuse to close root logins while logged in as root
+      block:
+        - name: Run the role with root logins closed
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_ssh_enabled: true
+            hardening_ssh_permit_root_login: "no"
+            hardening_sysctl_enabled: false
+            hardening_modules_enabled: false
+            hardening_auth_enabled: false
+            hardening_firewall_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Leave the login user out of the SSH allow list
+      when: safety_over_ssh | bool
+      vars:
+        safety_case: an SSH allow list without the login user
+        safety_expected: Refuse SSH user and group lists that leave out the login user
+      block:
+        - name: Run the role with an allow list that leaves out the login user
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_ssh_enabled: true
+            hardening_ssh_permit_root_login: "{{ 'prohibit-password' if safety_login_user == 'root' else 'no' }}"
+            hardening_ssh_password_authentication: true
+            hardening_ssh_allow_users:
+              - "{{ 'hardening-safety-nobody' if safety_login_user != 'hardening-safety-nobody' else 'nobody' }}"
+            hardening_sysctl_enabled: false
+            hardening_modules_enabled: false
+            hardening_auth_enabled: false
+            hardening_firewall_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Enable a firewall without the SSH port of the run
+      when: safety_over_ssh | bool
+      vars:
+        safety_case: a firewall without the SSH port
+        safety_expected: Refuse to enable a firewall that blocks the SSH port of this run
+      block:
+        - name: Run the role with a firewall that leaves out the SSH port
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_firewall_enabled: true
+            hardening_firewall_allowed_ports:
+              - "{{ '2/tcp' if safety_ssh_port == '1' else '1/tcp' }}"
+            hardening_ssh_enabled: false
+            hardening_sysctl_enabled: false
+            hardening_modules_enabled: false
+            hardening_auth_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Enable a firewall on a host that forwards or bridges packets
+      when:
+        - not safety_container | bool
+        - not safety_firewall_blocking | bool
+        - safety_forwarding | bool or safety_bridging | bool
+      vars:
+        safety_case: a firewall on a host that forwards or bridges packets
+        safety_expected: Refuse to enable a firewall that drops the packets this host forwards
+      block:
+        - name: Run the role with the firewall on
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_firewall_enabled: true
+            hardening_firewall_allowed_ports:
+              - "{{ safety_ssh_port }}/tcp"
+            hardening_ip_forwarding: false
+            hardening_ssh_enabled: false
+            hardening_sysctl_enabled: false
+            hardening_modules_enabled: false
+            hardening_auth_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Hide the task list of Proxmox VE from its web interface
+      when: safety_pve_host | bool
+      vars:
+        safety_case: a umask that hides the task list of Proxmox VE
+        safety_expected: Refuse a umask that hides the task list of Proxmox VE from its web interface
+      block:
+        - name: Run the role with a umask that hides files from others
+          ansible.builtin.include_role:
+            name: hardening
+          vars:
+            hardening_umask: "027"
+            hardening_su_restrict: false
+            hardening_ssh_enabled: false
+            hardening_sysctl_enabled: false
+            hardening_modules_enabled: false
+            hardening_firewall_enabled: false
+            hardening_fips_enabled: false
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Record where the run stopped
+          ansible.builtin.set_fact:
+            safety_results: "{{ safety_results + [__result] }}"
+          vars:
+            __result:
+              case: "{{ safety_case }}"
+              expected: "{{ safety_expected }}"
+              stopped_at: "{{ ansible_failed_task.name }}"
+              message: "{{ ansible_failed_result.msg | default('') }}"
+
+    - name: Check that each case stopped at its own check
+      ansible.builtin.assert:
+        that: safety_wrong | length == 0
+        fail_msg: "{{ safety_wrong }}"
+        success_msg: >-
+          Refused as expected: {{ (safety_results | map(attribute='case') | join(', ')) if safety_results else 'no case applies to this host' }}
+      vars:
+        safety_wrong: >-
+          {%- set result = namespace(lines=[]) -%}
+          {%- for case in safety_results if not case.stopped_at.endswith(case.expected) -%}
+          {%-   set result.lines = result.lines + [case.case ~ ': the run stopped at "' ~ case.stopped_at ~ '": ' ~ case.message] -%}
+          {%- endfor -%}
+          {{ result.lines | join(' | ') }}

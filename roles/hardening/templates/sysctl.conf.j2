@@ -1,0 +1,4 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+{% for key, value in __hardening_sysctl | dictsort %}
+{{ key }} = {{ value }}
+{% endfor %}

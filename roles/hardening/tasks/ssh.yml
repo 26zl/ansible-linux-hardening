@@ -1,0 +1,165 @@
+---
+- name: Check whether an SSH server is installed
+  ansible.builtin.stat:
+    path: /etc/ssh/sshd_config
+  register: __hardening_sshd_config
+
+- name: Harden the installed SSH server
+  when: __hardening_sshd_config.stat.exists
+  vars:
+    __hardening_sshd_expected:
+      permitrootlogin: "{{ hardening_ssh_permit_root_login }}"
+      passwordauthentication: "{{ hardening_ssh_password_authentication | bool | ternary('yes', 'no') }}"
+      permitemptypasswords: "no"
+      pubkeyauthentication: "yes"
+      hostbasedauthentication: "no"
+      ignorerhosts: "yes"
+      permituserenvironment: "no"
+      gssapiauthentication: "{{ hardening_ssh_gssapi_authentication | bool | ternary('yes', 'no') }}"
+      x11forwarding: "{{ hardening_ssh_x11_forwarding | bool | ternary('yes', 'no') }}"
+      allowtcpforwarding: "{{ hardening_ssh_allow_tcp_forwarding | bool | ternary('yes', 'no') }}"
+      allowstreamlocalforwarding: "{{ hardening_ssh_allow_tcp_forwarding | bool | ternary('yes', 'no') }}"
+      allowagentforwarding: "{{ hardening_ssh_allow_agent_forwarding | bool | ternary('yes', 'no') }}"
+      maxauthtries: "{{ hardening_ssh_max_auth_tries }}"
+      maxsessions: "{{ hardening_ssh_max_sessions }}"
+      maxstartups: "10:30:60"
+      logingracetime: "{{ hardening_ssh_login_grace_time }}"
+      clientaliveinterval: "{{ hardening_ssh_client_alive_interval }}"
+      clientalivecountmax: "{{ hardening_ssh_client_alive_count_max }}"
+      tcpkeepalive: "no"
+      compression: "no"
+      loglevel: verbose
+      banner: "{{ '/etc/issue.net' if hardening_banner_enabled | bool else '' }}"
+  block:
+    - name: Check existing SSH Match blocks before editing the configuration
+      ansible.builtin.include_tasks: ssh_match.yml
+      when: not hardening_ssh_match_overrides_allowed | bool
+
+    - name: Restrict access to the SSH server configuration
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Create the SSH server drop-in directory
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      register: __hardening_sshd_dir
+
+    # A standalone Include preserves other paths listed in an existing directive.
+    - name: Add the drop-in directory at the top if it has no standalone Include
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '(?i)^[ \t]*Include[ \t]+/etc/ssh/sshd_config\.d/\*\.conf[ \t]*(?:#.*)?$'
+        line: Include /etc/ssh/sshd_config.d/*.conf
+        insertbefore: BOF
+        validate: sshd -t -f %s
+      register: __hardening_sshd_include
+      when: not (ansible_check_mode and __hardening_sshd_dir is changed)
+
+    - name: Write the SSH server hardening settings
+      ansible.builtin.template:
+        src: sshd_hardening.conf.j2
+        dest: /etc/ssh/sshd_config.d/00-hardening.conf
+        owner: root
+        group: root
+        mode: "0600"
+        validate: sshd -t -f %s
+      register: __hardening_sshd_settings
+      when: not (ansible_check_mode and __hardening_sshd_dir is changed)
+
+    # A run that stops at one of the checks below leaves the marker, so the next run that passes them still reloads.
+    - name: Note that the SSH server has to be reloaded
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ __hardening_sshd_reload_marker }}"
+        owner: root
+        group: root
+        mode: "0600"
+      when:
+        - not ansible_check_mode
+        - __hardening_sshd_include is changed or __hardening_sshd_settings is changed
+
+    - name: Check the whole SSH server configuration
+      ansible.builtin.command: sshd -t
+      register: __hardening_sshd_test
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # On the Red Hat family a reload makes sshd exit when it rejects its configuration.
+    - name: Stop before a reload that the SSH server would not survive
+      ansible.builtin.assert:
+        that: __hardening_sshd_test.rc == 0
+        fail_msg: >-
+          sshd -t rejects the configuration with the role's drop-in, so the SSH server was not reloaded:
+          {{ __hardening_sshd_test.stderr | trim }}. Fix the configuration, or remove
+          /etc/ssh/sshd_config.d/00-hardening.conf, before sshd restarts.
+        quiet: true
+
+    - name: Read the effective SSH server configuration
+      ansible.builtin.command: sshd -T
+      register: __hardening_sshd_effective
+      changed_when: false
+      when: not ansible_check_mode
+
+    # Fails when sshd reads another value first, such as one set above the Include line.
+    - name: Verify that the hardening settings are in effect
+      ansible.builtin.assert:
+        that: __hardening_sshd_differing | length == 0
+        fail_msg: >-
+          sshd does not use the hardening settings for {{ __hardening_sshd_differing }}. Another file sets
+          them before /etc/ssh/sshd_config.d/00-hardening.conf is read, such as lines above the Include line
+          of /etc/ssh/sshd_config.
+        quiet: true
+      vars:
+        # OpenSSH 10 prints the keywords in mixed case and some flags as true or false, and prohibit-password
+        # under either of its two names.
+        __hardening_sshd_lines: >-
+          {{ __hardening_sshd_effective.stdout | lower
+             | regex_replace('(?m) false$', ' no') | regex_replace('(?m) true$', ' yes')
+             | regex_replace('(?m)^permitrootlogin without-password$', 'permitrootlogin prohibit-password') }}
+        # A keyword that this build of sshd lacks, such as GSSAPIAuthentication without GSSAPI, is left out.
+        __hardening_sshd_differing: >-
+          {%- set result = namespace(keys=[]) -%}
+          {%- for key, value in __hardening_sshd_expected.items() if value | string | length > 0 -%}
+          {%-   if __hardening_sshd_lines is search('(?m)^' ~ key ~ ' ')
+                  and __hardening_sshd_lines is not search('(?m)^' ~ key ~ ' ' ~ (value | string | lower | regex_escape) ~ '$') -%}
+          {%-     set result.keys = result.keys + [key] -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ result.keys | join(', ') }}
+      when: not ansible_check_mode
+
+    # Changing Include may bring an existing drop-in into scope.
+    - name: Check SSH Match blocks newly read through Include
+      ansible.builtin.include_tasks: ssh_match.yml
+      when:
+        - not hardening_ssh_match_overrides_allowed | bool
+        - not ansible_check_mode
+        - __hardening_sshd_include is changed
+
+    - name: Read whether a reload of the SSH server is pending
+      ansible.builtin.stat:
+        path: "{{ __hardening_sshd_reload_marker }}"
+      register: __hardening_sshd_reload_pending
+
+    - name: Reload the SSH server after validating the whole configuration
+      ansible.builtin.command: "systemctl try-reload-or-restart {{ __hardening_ssh_service }}"  # noqa: command-instead-of-module
+      changed_when: true
+      when:
+        - not ansible_check_mode
+        - __hardening_sshd_reload_pending.stat.exists
+
+    - name: Clear the pending reload
+      ansible.builtin.file:
+        path: "{{ __hardening_sshd_reload_marker }}"
+        state: absent
+      when:
+        - not ansible_check_mode
+        - __hardening_sshd_reload_pending.stat.exists

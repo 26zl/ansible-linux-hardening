@@ -1,0 +1,44 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+PermitRootLogin {{ hardening_ssh_permit_root_login }}
+PasswordAuthentication {{ hardening_ssh_password_authentication | bool | ternary('yes', 'no') }}
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+HostbasedAuthentication no
+IgnoreRhosts yes
+PermitUserEnvironment no
+GSSAPIAuthentication {{ hardening_ssh_gssapi_authentication | bool | ternary('yes', 'no') }}
+X11Forwarding {{ hardening_ssh_x11_forwarding | bool | ternary('yes', 'no') }}
+AllowTcpForwarding {{ hardening_ssh_allow_tcp_forwarding | bool | ternary('yes', 'no') }}
+AllowStreamLocalForwarding {{ hardening_ssh_allow_tcp_forwarding | bool | ternary('yes', 'no') }}
+AllowAgentForwarding {{ hardening_ssh_allow_agent_forwarding | bool | ternary('yes', 'no') }}
+MaxAuthTries {{ hardening_ssh_max_auth_tries }}
+MaxSessions {{ hardening_ssh_max_sessions }}
+MaxStartups 10:30:60
+LoginGraceTime {{ hardening_ssh_login_grace_time }}
+ClientAliveInterval {{ hardening_ssh_client_alive_interval }}
+ClientAliveCountMax {{ hardening_ssh_client_alive_count_max }}
+TCPKeepAlive no
+Compression no
+LogLevel VERBOSE
+{% if hardening_banner_enabled | bool %}
+Banner /etc/issue.net
+{% endif %}
+{% if hardening_ssh_allow_users | length > 0 %}
+AllowUsers {{ hardening_ssh_allow_users | join(' ') }}
+{% endif %}
+{% if hardening_ssh_allow_groups | length > 0 %}
+AllowGroups {{ hardening_ssh_allow_groups | join(' ') }}
+{% endif %}
+{# The Red Hat family sets its algorithms through the system-wide crypto policy, in the crypto area. #}
+{% if ansible_facts['os_family'] != 'RedHat' %}
+{% if hardening_ssh_strict_algorithms | bool %}
+{# Leaves the hybrid post-quantum key exchanges and curve25519, AEAD ciphers and encrypt-then-MAC MACs. #}
+Ciphers -*cbc*,*ctr*
+MACs -*md5*,*ripemd160*,*sha1*,umac-64*,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512
+KexAlgorithms -*sha1*,ecdh-sha2-*,diffie-hellman-*
+{% else %}
+Ciphers -*cbc*
+MACs -*md5*,*ripemd160*,*sha1*,umac-64*
+KexAlgorithms -*sha1*
+{% endif %}
+{% endif %}

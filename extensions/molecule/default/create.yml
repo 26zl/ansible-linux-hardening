@@ -1,0 +1,46 @@
+---
+- name: Create the test containers
+  hosts: molecule
+  gather_facts: false
+  vars:
+    # The stock images have no init system and no Python, so each container installs both and then boots.
+    bootstrap: |
+      set -e
+      if command -v apt-get >/dev/null; then
+          rm -f /usr/sbin/policy-rc.d
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd python3
+      else
+          dnf -y install systemd python3
+          if [ -e /usr/bin/dnf5 ]; then dnf -y install python3-libdnf5; fi
+      fi
+      exec /usr/lib/systemd/systemd
+  tasks:
+    - name: Start a container that boots systemd
+      containers.podman.podman_container:
+        name: "{{ inventory_hostname }}"
+        image: "{{ container_image }}"
+        command:
+          - sh
+          - -c
+          - "{{ bootstrap }}"
+        systemd: always
+        state: started
+      delegate_to: localhost
+
+    # Waited for on the controller: a module that waits inside the container loses its files when systemd empties /tmp during the boot.
+    # Attempts fail at once while the image installs systemd; one that hangs in the boot ends the task after the timeout.
+    - name: Wait until systemd has booted in the container
+      ansible.builtin.command: podman exec {{ inventory_hostname }} systemctl is-system-running --wait
+      delegate_to: localhost
+      register: boot
+      changed_when: false
+      failed_when: boot.stdout not in ['running', 'degraded']
+      until: boot is not failed
+      retries: 120
+      delay: 5
+      timeout: 600
+
+    - name: Wait for the connection to the container
+      ansible.builtin.wait_for_connection:
+        timeout: 60

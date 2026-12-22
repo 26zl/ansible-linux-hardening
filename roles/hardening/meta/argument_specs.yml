@@ -1,0 +1,276 @@
+---
+argument_specs:
+  main:
+    short_description: CIS- and STIG-aligned security baseline for Linux servers
+    description:
+      - Applies a security baseline to Debian, Ubuntu, RHEL-compatible, Amazon Linux and Fedora servers.
+      - Every area can be switched off with its C(hardening_<area>_enabled) variable or selected with the tag of the same name.
+      - The defaults are in C(defaults/main.yml). Those that differ between the profiles follow O(hardening_profile).
+    options:
+      hardening_profile:
+        type: str
+        choices:
+          - basic
+          - recommended
+          - extreme
+        description:
+          - Sets the defaults of the variables that differ between the profiles. A variable that is set explicitly wins,
+            except that the kernel parameters of the extreme profile go over O(hardening_sysctl_settings).
+          - V(basic) leaves out the auth and crypto areas and the home directory permissions, and allows SSH forwarding.
+          - V(recommended) is the CIS-aligned baseline.
+          - V(extreme) adds the firewall, automatic security updates, AIDE, locked audit rules, the strict SSH algorithms,
+            the NO-SHA1 crypto policy module, stricter account and SSH limits, and the kernel parameters
+            C(kernel.io_uring_disabled=2) and C(kernel.yama.ptrace_scope=2).
+      hardening_packages_enabled:
+        type: bool
+        description: Remove the packages in O(hardening_packages_absent).
+      hardening_sysctl_enabled:
+        type: bool
+        description: Write and apply the kernel parameters.
+      hardening_modules_enabled:
+        type: bool
+        description: Block the kernel modules in O(hardening_modules_disabled).
+      hardening_coredump_enabled:
+        type: bool
+        description: Disable core dumps through resource limits and systemd-coredump, and turn off apport, the crash reporter of Ubuntu.
+      hardening_ctrl_alt_del_enabled:
+        type: bool
+        description: Disable the reboot that Ctrl-Alt-Del triggers on the console.
+      hardening_auth_enabled:
+        type: bool
+        description:
+          - Harden password ageing, password quality, the lockout after failed logins, the umask, the shell timeout and su,
+            and refuse empty passwords.
+          - The lockout and the removal of nullok go through pam-auth-update on the Debian family and authselect on the
+            Red Hat family. PAM files that were edited by hand are never replaced; the run then fails and says what to do.
+      hardening_sudo_enabled:
+        type: bool
+        description: Install sudo, run its commands in a pseudo terminal and log them.
+      hardening_banner_enabled:
+        type: bool
+        description:
+          - Write the login banner to /etc/issue and /etc/issue.net and show it before SSH logins.
+          - On Proxmox VE, mask pvebanner.service, which would replace /etc/issue at every boot, and on
+            Proxmox Backup Server proxmox-backup-banner.service, which does the same.
+      hardening_crypto_enabled:
+        type: bool
+        description:
+          - On the Red Hat family, harden the system-wide crypto policy. The Debian family has none.
+          - Replaces the LEGACY policy with DEFAULT, adds the modules in O(hardening_crypto_policy_modules) that the
+            release ships, and adds the module HARDENING-SSH, which removes CBC ciphers and SHA-1 MACs from the SSH server.
+          - Leaves a host in FIPS mode alone.
+      hardening_fips_enabled:
+        type: bool
+        description:
+          - Enable FIPS mode with fips-mode-setup, on RHEL 9 and its rebuilds and on Amazon Linux 2023 only. FIPS mode
+            starts with the next boot; the role does not reboot.
+          - FIPS mode is for compliance. It removes Ed25519, X25519, ChaCha20 and the post-quantum key exchange, and
+            SSH then accepts only RSA and ECDSA keys.
+      hardening_ssh_enabled:
+        type: bool
+        description: Harden the OpenSSH server if one is installed.
+      hardening_auditd_enabled:
+        type: bool
+        description:
+          - Install auditd and deploy the audit rules.
+          - The rules in the kernel are compared with the role's own, and loaded again when some are missing. Locked rules
+            are left until the next reboot.
+      hardening_journald_enabled:
+        type: bool
+        description:
+          - Keep the systemd journal on disk and compressed.
+          - The run stops when a journald drop-in that is read after the role's sets another storage mode.
+      hardening_permissions_enabled:
+        type: bool
+        description: Restrict the permissions of the account databases, the cron directories and the home directories.
+      hardening_firewall_enabled:
+        type: bool
+        description:
+          - Enable the host firewall, ufw on the Debian family and firewalld on the Red Hat family.
+          - List the ports that must stay reachable in O(hardening_firewall_allowed_ports). Existing rules may allow other ports.
+          - A running firewalld gets the ports in its default zone without reloading. The run stops if that zone
+            accepts every connection or the host has bindings to other zones.
+      hardening_updates_enabled:
+        type: bool
+        description:
+          - Install security updates every day, with unattended-upgrades on the Debian family and dnf-automatic on the
+            Red Hat family. The host is never rebooted for them.
+          - On Raspberry Pi OS this includes every update of the Raspberry Pi archive and, on the 32-bit system, of the
+            Raspbian archive, which have no security suite.
+      hardening_aide_enabled:
+        type: bool
+        description: Install AIDE, create its database of the files as the role leaves them, and check them every day.
+      hardening_safety_checks:
+        type: bool
+        description:
+          - Stop before any change when the settings would cut off this run or the traffic of the host.
+          - Covers a root login that is about to be closed, a run that logs in with a password or a login user without
+            public keys while password logins are about to be disabled, SSH user and group lists that leave out the login
+            user, an Include line of the SSH drop-ins below a Match block, an SSH port or another listening port that the
+            firewall would close, counting the services of the default zone of firewalld, a host that forwards packets
+            or bridges them through its firewall while the firewall is about to be enabled, packet forwarding that is in
+            use, a loaded kernel module that is about to be blocked, root logins, SSH forwarding or allow lists that would
+            shut out the other nodes of a Proxmox VE cluster, a umask that would hide the task list of Proxmox VE from its
+            web interface, a run that does not become root with sudo while su is about to be restricted, and FIPS mode for
+            a login user without an RSA or ECDSA key.
+      hardening_packages_absent:
+        type: list
+        elements: str
+        description: Packages to remove. Names that a distribution does not know are ignored.
+      hardening_ip_forwarding:
+        type: bool
+        description:
+          - Leave the forwarding parameters of IPv4 and IPv6 as the host has them, instead of turning forwarding off.
+          - Set it on routers, VPN gateways and container or Kubernetes hosts.
+      hardening_sysctl_settings:
+        type: dict
+        description:
+          - Kernel parameters to write to /etc/sysctl.d/zz-hardening.conf, with dotted names.
+          - The kernel parameters of the extreme profile go over them; change those with O(hardening_sysctl_overrides).
+      hardening_sysctl_overrides:
+        type: dict
+        description:
+          - Kernel parameters merged over O(hardening_sysctl_settings), to change or add single ones.
+          - A parameter set to null is left out of the file, so the kernel keeps its own value from the next boot on.
+          - A parameter that the running kernel lacks, such as one of Yama on Raspberry Pi OS, is left out of the file
+            and named in the output.
+      hardening_modules_disabled:
+        type: list
+        elements: str
+        description:
+          - Kernel modules that can no longer be loaded.
+          - A module that the kernel has built in, such as usb-storage on Raspberry Pi OS, stays available, and the role
+            names it in the output.
+      hardening_password_max_days:
+        type: int
+        description: PASS_MAX_DAYS in /etc/login.defs. Applies to accounts created afterwards.
+      hardening_password_min_days:
+        type: int
+        description:
+          - PASS_MIN_DAYS in /etc/login.defs. Applies to accounts created afterwards.
+          - shadow-utils 4.20 and later, which Fedora 45 ships, no longer have a minimum password age and ignore it.
+      hardening_password_warn_age:
+        type: int
+        description: PASS_WARN_AGE in /etc/login.defs. Applies to accounts created afterwards.
+      hardening_password_inactive_days:
+        type: int
+        description: Days after password expiry until an account created afterwards is locked.
+      hardening_password_min_length:
+        type: int
+        description: Minimum password length enforced by pam_pwquality.
+      hardening_password_min_classes:
+        type: int
+        description: Number of character classes a password needs, out of upper case, lower case, digits and others.
+      hardening_faillock_deny:
+        type: int
+        description: Failed logins until pam_faillock locks an account.
+      hardening_faillock_unlock_time:
+        type: int
+        description: Seconds until a locked account is unlocked again. 0 keeps it locked until an administrator resets it.
+      hardening_umask:
+        type: str
+        description: Default umask for login shells and in /etc/login.defs. Quote the value, or YAML reads 027 as a number.
+      hardening_shell_timeout:
+        type: int
+        description: Seconds until an idle login shell is closed. 0 sets no timeout.
+      hardening_su_restrict:
+        type: bool
+        description: Allow su only for root and the members of O(hardening_su_group).
+      hardening_su_group:
+        type: str
+        description: Group whose members may use su. The role creates it empty.
+      hardening_sudo_log_file:
+        type: path
+        description: File that sudo logs every command to. sudo-rs, the default sudo of Ubuntu 26.04, logs to syslog only.
+      hardening_banner_text:
+        type: str
+        description: Text of the login banner. Keep operating system names and versions out of it.
+      hardening_ssh_permit_root_login:
+        type: str
+        choices:
+          - "no"
+          - prohibit-password
+          - forced-commands-only
+          - "yes"
+        description: PermitRootLogin. Quote the value, or YAML reads it as a boolean.
+      hardening_ssh_password_authentication:
+        type: bool
+        description: Allow SSH logins with a password.
+      hardening_ssh_allow_users:
+        type: list
+        elements: str
+        description: Users allowed to log in over SSH, as sshd patterns. Empty allows every user.
+      hardening_ssh_allow_groups:
+        type: list
+        elements: str
+        description: Groups allowed to log in over SSH, as sshd patterns. Empty allows every group.
+      hardening_ssh_max_auth_tries:
+        type: int
+        description: MaxAuthTries.
+      hardening_ssh_max_sessions:
+        type: int
+        description: MaxSessions.
+      hardening_ssh_login_grace_time:
+        type: int
+        description: LoginGraceTime in seconds.
+      hardening_ssh_client_alive_interval:
+        type: int
+        description: ClientAliveInterval in seconds.
+      hardening_ssh_client_alive_count_max:
+        type: int
+        description: ClientAliveCountMax.
+      hardening_ssh_allow_tcp_forwarding:
+        type: bool
+        description: Allow TCP forwarding. A jump host needs it.
+      hardening_ssh_allow_agent_forwarding:
+        type: bool
+        description: Allow SSH agent forwarding.
+      hardening_ssh_x11_forwarding:
+        type: bool
+        description: Allow X11 forwarding.
+      hardening_ssh_gssapi_authentication:
+        type: bool
+        description: Allow GSSAPI authentication. Kerberos and FreeIPA single sign-on need it.
+      hardening_ssh_strict_algorithms:
+        type: bool
+        description:
+          - Limit the SSH server to the hybrid post-quantum key exchanges and curve25519, AEAD ciphers and
+            encrypt-then-MAC MACs. Clients need curve25519 and ChaCha20-Poly1305 or AES-GCM, which OpenSSH has since
+            6.5 and PuTTY since 0.68.
+          - The Red Hat family gets it through the crypto policy module of O(hardening_crypto_enabled).
+      hardening_ssh_match_overrides_allowed:
+        type: bool
+        description:
+          - Accept Match blocks in the SSH server configuration that loosen the hardening settings for some users, groups
+            or addresses, such as password logins for an SFTP group.
+          - By default the run fails after the SSH settings are written and lists the lines of such blocks.
+      hardening_crypto_policy_modules:
+        type: list
+        elements: str
+        description:
+          - Crypto policy modules to add on the Red Hat family. Modules that the release does not ship are skipped.
+          - V(PQ) turns on the hybrid post-quantum key exchange on RHEL 9 and Amazon Linux 2023; later releases have it by default.
+          - V(NO-SHA1) also rejects SHA-1 in package signatures, so a repository signed that way stops working.
+      hardening_updates_security_only:
+        type: bool
+        description:
+          - Have dnf-automatic install only updates that fix security issues. CentOS Stream publishes no security
+            advisories and always gets all updates.
+          - unattended-upgrades keeps the origins that the distribution configures, which are the security archive and,
+            on Debian, the point releases. On Raspberry Pi OS the role adds its archives, which have no security suite.
+      hardening_auditd_immutable:
+        type: bool
+        description: Lock the audit rules until the next reboot. Later rule changes then need a reboot as well.
+      hardening_home_permissions_enabled:
+        type: bool
+        description: Remove group write and all world access from the directories directly under /home.
+      hardening_firewall_allowed_ports:
+        type: list
+        elements: str
+        description: Ports that stay reachable, such as V(443/tcp) or V(8000-8100/udp).
+      hardening_firewall_ignored_ports:
+        type: list
+        elements: str
+        description:
+          - Ports where services listen that the firewall is meant to block, such as V(123/udp) of an NTP client.
+          - The safety check for listening services leaves them out, and the role opens none of them.

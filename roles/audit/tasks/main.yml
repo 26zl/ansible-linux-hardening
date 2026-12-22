@@ -1,0 +1,150 @@
+---
+# get_url skips the verification when the checksum is empty, and the tools run as root.
+- name: Check that the downloads are pinned to a SHA-256 checksum
+  ansible.builtin.assert:
+    that: item.value is match('sha256:[0-9a-f]{64}\\Z')
+    fail_msg: "{{ item.name }} is not a checksum of the form sha256:<64 hexadecimal digits>."
+    quiet: true
+  loop:
+    - name: audit_lynis_checksum
+      value: "{{ audit_lynis_checksum }}"
+    - name: audit_kernel_checker_checksum
+      value: "{{ audit_kernel_checker_checksum }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.name == 'audit_lynis_checksum' or audit_kernel_checker_enabled | bool
+
+- name: Audit the host
+  when: not ansible_check_mode
+  vars:
+    __audit_lynis_scores: "{{ __audit_lynis_report.stdout | regex_findall('(?m)^hardening_index=([0-9]+)$') }}"
+  block:
+    - name: Create a working directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: audit.
+      register: __audit_dir
+
+    - name: Create the tool directories
+      ansible.builtin.file:
+        path: "{{ __audit_dir.path }}/{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - lynis
+        - kernel-hardening-checker
+
+    - name: Check whether tar is installed
+      ansible.builtin.command: tar --version  # noqa: command-instead-of-module
+      register: __audit_tar
+      changed_when: false
+      failed_when: false
+
+    # The downloads are unpacked with it, and a minimal installation of the Red Hat family has none.
+    - name: Install tar
+      ansible.builtin.package:
+        name: tar
+        state: present
+      when: __audit_tar.rc != 0
+
+    - name: Download Lynis
+      ansible.builtin.get_url:
+        url: "{{ audit_lynis_url }}"
+        dest: "{{ __audit_dir.path }}/lynis.tar.gz"
+        checksum: "{{ audit_lynis_checksum }}"
+        mode: "0600"
+
+    # Lynis refuses to run from files that belong to another user.
+    - name: Unpack Lynis
+      ansible.builtin.unarchive:
+        src: "{{ __audit_dir.path }}/lynis.tar.gz"
+        dest: "{{ __audit_dir.path }}/lynis"
+        remote_src: true
+        owner: root
+        group: root
+        extra_opts:
+          - --strip-components=1
+
+    - name: Run Lynis
+      ansible.builtin.command:
+        cmd: sh ./lynis audit system --cronjob
+        chdir: "{{ __audit_dir.path }}/lynis"
+      changed_when: false
+
+    - name: Read only the fields used in the Lynis summary
+      ansible.builtin.command:
+        argv:
+          - grep
+          - -E
+          - '^(hardening_index=[0-9]+$|(warning|suggestion)\[\]=)'
+          - /var/log/lynis-report.dat
+      register: __audit_lynis_report
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Verify that Lynis reported one hardening index
+      ansible.builtin.assert:
+        that:
+          - __audit_lynis_report.rc | default(2) <= 1
+          - __audit_lynis_scores | length == 1
+        fail_msg: Lynis did not report a single hardening index. Check /var/log/lynis.log and /var/log/lynis-report.dat on the host.
+        quiet: true
+
+    - name: Check the kernel parameters
+      when: audit_kernel_checker_enabled | bool
+      block:
+        - name: Download kernel-hardening-checker
+          ansible.builtin.get_url:
+            url: "{{ audit_kernel_checker_url }}"
+            dest: "{{ __audit_dir.path }}/kernel-hardening-checker.tar.gz"
+            checksum: "{{ audit_kernel_checker_checksum }}"
+            mode: "0600"
+
+        - name: Unpack kernel-hardening-checker
+          ansible.builtin.unarchive:
+            src: "{{ __audit_dir.path }}/kernel-hardening-checker.tar.gz"
+            dest: "{{ __audit_dir.path }}/kernel-hardening-checker"
+            remote_src: true
+            extra_opts:
+              - --strip-components=1
+
+        # Written on the host, because some parameters, such as the TCP Fast Open key, are secrets.
+        - name: Save the kernel parameters for the checker
+          ansible.builtin.shell: sysctl -a > sysctl.txt 2> /dev/null
+          args:
+            chdir: "{{ __audit_dir.path }}"
+          changed_when: false
+
+        - name: Run kernel-hardening-checker
+          ansible.builtin.command:
+            cmd: python3 bin/kernel-hardening-checker --sysctl ../sysctl.txt --mode json
+            chdir: "{{ __audit_dir.path }}/kernel-hardening-checker"
+          register: __audit_kernel_checker
+          changed_when: false
+
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: "{{ __audit_summary }}"
+      vars:
+        __audit_report: "{{ __audit_lynis_report.stdout }}"
+        __audit_kernel_checks: "{{ __audit_kernel_checker.stdout | default('[]') | from_json }}"
+        # A finding is reported as "ID|text|detail|solution|", with "-" for an empty field.
+        __audit_finding: '^([^|]*)\|([^|]*)\|-?([^|]*)\|.*$'
+        __audit_summary:
+          lynis_hardening_index: "{{ __audit_lynis_scores | first | int }}"
+          lynis_warnings: >-
+            {{ __audit_report | regex_findall('(?m)^warning\[\]=(.*)$')
+               | map('regex_replace', __audit_finding, '\1: \2: \3') | map('regex_replace', ': $', '') | list }}
+          lynis_suggestions: >-
+            {{ __audit_report | regex_findall('(?m)^suggestion\[\]=(.*)$')
+               | map('regex_replace', __audit_finding, '\1: \2: \3') | map('regex_replace', ': $', '') | list }}
+          lynis_report: /var/log/lynis-report.dat
+          kernel_parameters_passed: "{{ __audit_kernel_checks | selectattr('check_result_bool') | list | length }}"
+          kernel_parameters_failed: "{{ __audit_kernel_checks | rejectattr('check_result_bool') | map(attribute='option_name') | list }}"
+  always:
+    - name: Remove the working directory
+      ansible.builtin.file:
+        path: "{{ __audit_dir.path }}"
+        state: absent
+      when: __audit_dir.path is defined

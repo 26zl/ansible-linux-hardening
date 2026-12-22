@@ -1,0 +1,34 @@
+---
+- name: Check which sensitive files are present
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+  loop: "{{ __hardening_file_modes }}"
+  loop_control:
+    label: "{{ item.path }}"
+  register: __hardening_files
+
+- name: Restrict access to the sensitive files
+  ansible.builtin.file:
+    path: "{{ item.item.path }}"
+    mode: "{{ item.item.mode }}"
+  loop: "{{ __hardening_files.results }}"
+  loop_control:
+    label: "{{ item.item.path }}"
+  when: item.stat.exists
+
+- name: List the home directories
+  ansible.builtin.find:
+    paths: /home
+    file_type: directory
+    recurse: false
+  register: __hardening_homes
+  when: hardening_home_permissions_enabled | bool
+
+- name: Remove group write and world access from the home directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    mode: g-w,o-rwx
+  loop: "{{ __hardening_homes.files | default([]) | selectattr('mode', 'search', '([2367][0-7]|[1-7])$') | list }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: hardening_home_permissions_enabled | bool

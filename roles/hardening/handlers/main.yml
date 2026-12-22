@@ -1,0 +1,35 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+# Unlike the service module, this leaves a server that is stopped on purpose stopped.
+- name: Reload the SSH server
+  ansible.builtin.command: "systemctl try-reload-or-restart {{ __hardening_ssh_service }}"  # noqa: command-instead-of-module
+  changed_when: true
+
+# Immutable rules cannot be replaced until the next reboot, which is then what loads the new ones.
+- name: Load the audit rules
+  ansible.builtin.command: augenrules --load
+  register: __hardening_augenrules
+  changed_when: true
+  failed_when:
+    - __hardening_augenrules.rc != 0
+    - "'immutable' not in __hardening_augenrules.stdout ~ __hardening_augenrules.stderr"
+  when: not __hardening_container
+
+- name: Restart journald
+  ansible.builtin.service:
+    name: systemd-journald
+    state: restarted
+  notify: Move the journal to disk
+
+# journald writes to /var/log/journal only after a flush, which systemd asks for at boot. On a host that booted without
+# that directory, the journal would otherwise stay in /run until the next boot.
+- name: Move the journal to disk
+  ansible.builtin.command: journalctl --flush
+  changed_when: true
+
+- name: Reload ufw
+  ansible.builtin.command: ufw reload
+  changed_when: true

@@ -1,0 +1,8 @@
+---
+# Use the tag archive because downloads.cisofy.com rejects Ansible's HTTP client.
+audit_lynis_url: https://github.com/CISOfy/lynis/archive/refs/tags/3.1.7.tar.gz
+audit_lynis_checksum: sha256:48d829d0dc2c583a3e838cc09a7190b69a3af844bcb913c7cf9c0226b04b95c5
+
+audit_kernel_checker_enabled: true
+audit_kernel_checker_url: https://github.com/a13xp0p0v/kernel-hardening-checker/archive/refs/tags/v0.6.17.1.tar.gz
+audit_kernel_checker_checksum: sha256:2383e851b44fe74c9a5db32919b897af05f022e676e8d1184cc53594bb9b344c

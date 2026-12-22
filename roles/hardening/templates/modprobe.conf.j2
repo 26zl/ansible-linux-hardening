@@ -1,0 +1,5 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+{% for module in hardening_modules_disabled %}
+install {{ module }} /bin/false
+blacklist {{ module }}
+{% endfor %}

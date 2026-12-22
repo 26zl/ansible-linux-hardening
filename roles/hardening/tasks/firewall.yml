@@ -1,0 +1,18 @@
+---
+- name: Install the firewall
+  ansible.builtin.package:
+    name: "{{ __hardening_firewall_package }}"
+    state: present
+  register: __hardening_firewall_install
+
+- name: Configure ufw
+  ansible.builtin.import_tasks: firewall_ufw.yml
+  when:
+    - ansible_facts['os_family'] == 'Debian'
+    - not (ansible_check_mode and __hardening_firewall_install is changed)
+
+- name: Configure firewalld
+  ansible.builtin.import_tasks: firewall_firewalld.yml
+  when:
+    - ansible_facts['os_family'] == 'RedHat'
+    - not (ansible_check_mode and __hardening_firewall_install is changed)

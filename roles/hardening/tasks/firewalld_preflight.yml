@@ -1,0 +1,90 @@
+---
+- name: Read the firewalld default zone and bindings
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nondefault_bindings() {
+        awk -v default_zone="$zone" -v origin="$1" '
+            /^[^[:space:]]/ { zone = $1 }
+            zone != default_zone && /^[[:space:]]*(interfaces|sources):[[:space:]]*[^[:space:]]/ {
+                print origin " zone " zone
+            }
+        '
+    }
+
+    zone=public
+    target=default
+    if command -v firewall-offline-cmd >/dev/null; then
+        zone=$(firewall-offline-cmd --get-default-zone)
+        target=$(firewall-offline-cmd --zone="$zone" --get-target)
+        [ -n "$zone" ] && [ -n "$target" ] || exit 1
+    fi
+    printf '%s\n' "$zone" "$target"
+
+    if command -v firewall-offline-cmd >/dev/null; then
+        permanent=$(firewall-offline-cmd --list-all-zones)
+        printf '%s\n' "$permanent" | nondefault_bindings permanent
+    else
+        for path in /etc/firewalld/firewalld.conf /etc/firewalld/zones/*.xml; do
+            if [ -e "$path" ]; then
+                printf '%s\n' 'existing firewalld configuration without firewall-offline-cmd'
+                break
+            fi
+        done
+    fi
+
+    if systemctl is-active --quiet firewalld; then
+        runtime_zone=$(firewall-cmd --get-default-zone)
+        if [ "$runtime_zone" != "$zone" ]; then
+            printf '%s\n' 'runtime and permanent default zones differ'
+        fi
+        runtime=$(firewall-cmd --get-active-zones)
+        printf '%s\n' "$runtime" | nondefault_bindings runtime
+    fi
+
+    if systemctl is-active --quiet NetworkManager; then
+        connections=$(nmcli -g UUID connection show)
+        for connection in $connections; do
+            connection_zone=$(nmcli -g connection.zone connection show uuid "$connection")
+            if [ -n "$connection_zone" ] && [ "$connection_zone" != "$zone" ]; then
+                printf '%s\n' 'NetworkManager connection'
+            fi
+        done
+    elif systemctl is-enabled --quiet NetworkManager; then
+        printf '%s\n' 'NetworkManager is enabled but stopped, so its profiles could not be checked'
+    fi
+
+    for path in /etc/sysconfig/network-scripts/ifcfg-*; do
+        [ -f "$path" ] || continue
+        awk -v default_zone="$zone" '
+            sub(/^[[:space:]]*ZONE[[:space:]]*=[[:space:]]*/, "") {
+                sub(/[[:space:]]+#.*$/, "")
+                gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "")
+                if ($0 != "" && $0 != default_zone) print "ifcfg connection"
+            }
+        ' "$path"
+    done
+  args:
+    executable: /bin/bash
+  environment:
+    LC_ALL: C
+  register: __hardening_firewalld_zone_configuration
+  changed_when: false
+  check_mode: false
+
+- name: Check that the default zone of firewalld blocks connections
+  ansible.builtin.assert:
+    that: __hardening_firewalld_zone_configuration.stdout_lines[1] != 'ACCEPT'
+    fail_msg: >-
+      The default zone of firewalld, {{ __hardening_firewalld_zone_configuration.stdout_lines[0] }}, accepts every
+      connection. Configure a default zone that blocks unlisted connections and allows the required services,
+      or set hardening_firewall_enabled to false.
+    quiet: true
+
+- name: Refuse firewalld configurations that may use a non-default zone
+  ansible.builtin.assert:
+    that: __hardening_firewalld_zone_configuration.stdout_lines | length == 2
+    fail_msg: >-
+      The role opens ports only in firewalld's default zone ({{ __hardening_firewalld_zone_configuration.stdout_lines[0] }}).
+      Review the firewalld configuration ({{ __hardening_firewalld_zone_configuration.stdout_lines[2:] | unique | join(', ') }}).
+      If this host uses multiple zones, set hardening_firewall_enabled to false and manage the firewall separately.
+    quiet: true

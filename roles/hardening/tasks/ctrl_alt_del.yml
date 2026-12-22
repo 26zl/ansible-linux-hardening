@@ -1,0 +1,34 @@
+---
+# The Red Hat family ships this path as a link to reboot.target, which "systemctl mask" refuses to replace.
+- name: Mask the Ctrl-Alt-Del reboot target
+  ansible.builtin.file:
+    src: /dev/null
+    dest: /etc/systemd/system/ctrl-alt-del.target
+    state: link
+  notify: Reload systemd
+
+- name: Create the systemd manager drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: __hardening_systemd_dir
+
+# Seven presses within two seconds reboot the machine even while the target is masked.
+- name: Disable the forced reboot on repeated Ctrl-Alt-Del
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible: gh_26zl.linux_hardening
+      [Manager]
+      CtrlAltDelBurstAction=none
+    dest: /etc/systemd/system.conf.d/hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+  when: not (ansible_check_mode and __hardening_systemd_dir is changed)
+
+- name: Reload systemd before anything else can fail
+  ansible.builtin.meta: flush_handlers

@@ -1,0 +1,130 @@
+---
+- name: Prepare the test containers
+  hosts: molecule
+  gather_facts: true
+  tasks:
+    - name: Install what a Debian or Ubuntu server already has
+      ansible.builtin.apt:
+        name:
+          - cron
+          - kmod
+          - logrotate
+          - openssh-client
+          - openssh-server
+          - procps
+        update_cache: true
+      when: ansible_facts['os_family'] == 'Debian'
+
+    # Raspberry Pi OS is Debian with the archives and settings of Raspberry Pi. The kernel stays that of the host, so
+    # these containers test the archives, the journald setting and, for the 32-bit system, its os-release.
+    - name: Set up the container like Raspberry Pi OS
+      when: raspberry_pi_os is defined
+      block:
+        - name: Install the certificates of the download and the tool that writes the Release file of the local archive
+          ansible.builtin.apt:
+            name:
+              - apt-utils
+              - ca-certificates
+
+        - name: Download the keyring of the Raspberry Pi archive
+          ansible.builtin.get_url:
+            url: https://archive.raspberrypi.com/debian/pool/main/r/raspberrypi-archive-keyring/raspberrypi-archive-keyring_2025.1+rpt1_all.deb
+            checksum: sha256:2e727149d7acb8cc7f604e66d0049161039c8aa1eaf1175e54f9e69d963d60e4
+            dest: /root/raspberrypi-archive-keyring.deb
+            mode: "0644"
+
+        - name: Install the keyring of the Raspberry Pi archive
+          ansible.builtin.apt:
+            deb: /root/raspberrypi-archive-keyring.deb
+
+        - name: Add the Raspberry Pi archive
+          ansible.builtin.copy:
+            content: |
+              Types: deb
+              URIs: http://archive.raspberrypi.com/debian/
+              Suites: trixie
+              Components: main
+              Signed-By: /usr/share/keyrings/raspberrypi-archive-keyring.pgp
+            dest: /etc/apt/sources.list.d/raspi.sources
+            mode: "0644"
+
+        - name: Create the journald drop-in directory of the distribution
+          ansible.builtin.file:
+            path: /usr/lib/systemd/journald.conf.d
+            state: directory
+            mode: "0755"
+
+        - name: Keep the journal in memory, as Raspberry Pi OS does
+          ansible.builtin.copy:
+            content: |
+              [Journal]
+              Storage=volatile
+            dest: /usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf
+            mode: "0644"
+
+        - name: Write the os-release of the 32-bit system
+          ansible.builtin.copy:
+            content: |
+              PRETTY_NAME="Raspbian GNU/Linux 13 (trixie)"
+              NAME="Raspbian GNU/Linux"
+              VERSION_ID="13"
+              VERSION="13 (trixie)"
+              VERSION_CODENAME=trixie
+              ID=raspbian
+              ID_LIKE=debian
+              HOME_URL="http://www.raspbian.org/"
+              SUPPORT_URL="http://www.raspbian.org/RaspbianForums"
+              BUG_REPORT_URL="http://www.raspbian.org/RaspbianBugs"
+            dest: /usr/lib/os-release
+            mode: "0644"
+          when: raspberry_pi_os | int == 32
+
+        - name: Read the architecture of the packages
+          ansible.builtin.command: dpkg --print-architecture
+          register: dpkg_architecture
+          changed_when: false
+
+        # The Raspbian archive has packages for 32-bit Arm only, so a local archive with its name stands in for it, with
+        # one package that is never installed, because apt lists no archive without packages.
+        - name: Add an archive that says it is the Raspbian archive
+          ansible.builtin.shell: |
+            set -e
+            dir=/srv/raspbian/dists/trixie
+            mkdir -p "$dir/main/binary-{{ dpkg_architecture.stdout }}"
+            printf '%s\n' 'Package: raspbian-placeholder' 'Version: 1.0' 'Architecture: all' \
+              'Maintainer: Test <test@example.invalid>' 'Filename: pool/main/r/raspbian-placeholder_1.0_all.deb' \
+              'Size: 1' 'SHA256: 0000000000000000000000000000000000000000000000000000000000000000' \
+              'Description: placeholder for the Raspbian archive' > "$dir/main/binary-{{ dpkg_architecture.stdout }}/Packages"
+            apt-ftparchive -o APT::FTPArchive::Release::Origin=Raspbian -o APT::FTPArchive::Release::Label=Raspbian \
+              -o APT::FTPArchive::Release::Suite=stable -o APT::FTPArchive::Release::Codename=trixie \
+              -o APT::FTPArchive::Release::Architectures={{ dpkg_architecture.stdout }} \
+              -o APT::FTPArchive::Release::Components=main release "$dir" > /root/Release
+            mv /root/Release "$dir/Release"
+            echo 'deb [trusted=yes] file:/srv/raspbian trixie main' > /etc/apt/sources.list.d/raspbian.list
+          args:
+            creates: /etc/apt/sources.list.d/raspbian.list
+          when: raspberry_pi_os | int == 32
+
+        - name: Read the indexes of the new archives
+          ansible.builtin.apt:
+            update_cache: true
+
+    - name: Install what a Red Hat family server already has
+      ansible.builtin.package:
+        name:
+          - cronie
+          - findutils
+          - kmod
+          - logrotate
+          - openssh-clients
+          - openssh-server
+          - procps-ng
+          - systemd-udev
+        state: present
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: Start the SSH server
+      ansible.builtin.service:
+        name: "{{ 'ssh' if ansible_facts['os_family'] == 'Debian' else 'sshd' }}"
+        state: started
+        enabled: true

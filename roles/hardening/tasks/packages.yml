@@ -1,0 +1,5 @@
+---
+- name: Remove insecure legacy packages
+  ansible.builtin.package:
+    name: "{{ hardening_packages_absent }}"
+    state: absent
