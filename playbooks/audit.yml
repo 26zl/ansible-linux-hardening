@@ -1,0 +1,7 @@
+---
+- name: Audit Linux servers
+  hosts: "{{ audit_hosts | default('all') }}"
+  become: true
+  gather_facts: false
+  roles:
+    - role: audit

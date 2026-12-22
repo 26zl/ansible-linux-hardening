@@ -1,0 +1,87 @@
+---
+- name: Install the automatic updates
+  ansible.builtin.package:
+    name: "{{ __hardening_updates_package }}"
+    state: present
+  register: __hardening_updates_install
+
+- name: Configure the automatic updates
+  when: not (ansible_check_mode and __hardening_updates_install is changed)
+  block:
+    # unattended-upgrades keeps the origins the distribution ships: the security archive, and on Debian the point releases.
+    - name: Turn on the package index refresh and unattended-upgrades
+      ansible.builtin.lineinfile:
+        path: /etc/apt/apt.conf.d/20auto-upgrades
+        regexp: '^\s*{{ item }}\s'
+        line: '{{ item }} "1";'
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - APT::Periodic::Update-Package-Lists
+        - APT::Periodic::Unattended-Upgrade
+      when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Read the package archives that apt uses
+      ansible.builtin.command: apt-cache policy
+      register: __hardening_apt_policy
+      changed_when: false
+      check_mode: false
+      when: ansible_facts['os_family'] == 'Debian'
+
+    # The configuration that unattended-upgrades ships names only Debian's archives, so on Raspberry Pi OS it leaves out
+    # the kernel and firmware, and on the 32-bit system every package. Those archives have no security suite.
+    - name: Install the updates of the Raspberry Pi OS archives too
+      ansible.builtin.template:
+        src: unattended-upgrades-raspberry-pi.j2
+        dest: /etc/apt/apt.conf.d/51hardening-raspberry-pi
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - ansible_facts['os_family'] == 'Debian'
+        - __hardening_raspberry_pi_origins | length > 0
+
+    - name: Remove the Raspberry Pi OS archives from the automatic updates when apt no longer uses them
+      ansible.builtin.file:
+        path: /etc/apt/apt.conf.d/51hardening-raspberry-pi
+        state: absent
+      when:
+        - ansible_facts['os_family'] == 'Debian'
+        - __hardening_raspberry_pi_origins | length == 0
+
+    - name: Add the commands section to the dnf-automatic configuration
+      ansible.builtin.lineinfile:
+        path: "{{ __hardening_dnf_automatic_conf }}"
+        line: "[commands]"
+        insertbefore: BOF
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    # CentOS Stream publishes no security advisories, so a security-only setting would install nothing there.
+    - name: Have dnf-automatic install the updates
+      ansible.builtin.lineinfile:
+        path: "{{ __hardening_dnf_automatic_conf }}"
+        regexp: '^\s*{{ item.key }}\s*='
+        line: "{{ item.key }} = {{ item.value }}"
+        insertafter: '^\[commands\]'
+      loop:
+        - key: upgrade_type
+          value: >-
+            {{ 'security' if hardening_updates_security_only | bool and ansible_facts['distribution'] != 'CentOS' else 'default' }}
+        - key: apply_updates
+          value: "yes"
+      loop_control:
+        label: "{{ item.key }}"
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: Enable the timers of the automatic updates
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: "{{ __hardening_updates_timers }}"

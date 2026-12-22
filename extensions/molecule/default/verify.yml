@@ -1,0 +1,673 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    in_container: "{{ ansible_facts['virtualization_type'] in ['container', 'docker', 'lxc', 'podman'] }}"
+    profile: "{{ hardening_profile | default('recommended') }}"
+    basic: "{{ profile == 'basic' }}"
+    extreme: "{{ profile == 'extreme' }}"
+    # FIPS mode keeps the algorithms of its own policy.
+    fips: "{{ ansible_facts['fips'] }}"
+    firewall_enabled: "{{ hardening_firewall_enabled | default(extreme) }}"
+    updates_enabled: "{{ hardening_updates_enabled | default(extreme) }}"
+    aide_enabled: "{{ hardening_aide_enabled | default(extreme) }}"
+    auditd_immutable: "{{ hardening_auditd_immutable | default(extreme) }}"
+    # The archives that prepare.yml adds to the containers set up like Raspberry Pi OS.
+    raspberry_pi_origins: >-
+      {{ [] if raspberry_pi_os is not defined
+         else ['Raspberry Pi Foundation'] + (['Raspbian'] if raspberry_pi_os | int == 32 else []) }}
+    test_user: hardening-test
+    # FIPS mode on RHEL 9 accepts no Ed25519 keys.
+    test_key_type: "{{ 'ecdsa' if fips | bool else 'ed25519' }}"
+    test_key: /home/hardening-test/.ssh/id_{{ test_key_type }}
+    # Single quotes, so the login shell expands the variable and not the shell that sshd starts.
+    login_probe: "bash -lc 'umask; echo $TMOUT; ulimit -Hc'"
+    ssh_command:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+    sudo_command:
+      - runuser
+      - -u
+      - hardening-test
+      - --
+      - sudo
+      - -S
+      - -k
+      - "true"
+    su_command:
+      - runuser
+      - -u
+      - hardening-test
+      - --
+      - su
+      - hardening-test
+      - -c
+      - "true"
+  tasks:
+    - name: Read the effective SSH server configuration
+      ansible.builtin.command: sshd -T
+      register: sshd
+      changed_when: false
+
+    # OpenSSH 10 prints the keywords in mixed case.
+    - name: Check the SSH server settings
+      ansible.builtin.assert:
+        that: item in sshd.stdout_lines | map('lower')
+        quiet: true
+      loop:
+        - permitrootlogin no
+        - passwordauthentication no
+        - permitemptypasswords no
+        - hostbasedauthentication no
+        - gssapiauthentication no
+        - x11forwarding no
+        - allowtcpforwarding {{ forwarding }}
+        - allowstreamlocalforwarding {{ forwarding }}
+        - allowagentforwarding {{ forwarding }}
+        - maxauthtries {{ 3 if extreme | bool else 4 }}
+        - maxsessions 10
+        - logingracetime {{ 30 if extreme | bool else 60 }}
+        - clientaliveinterval 300
+        - clientalivecountmax 3
+        - loglevel verbose
+        - banner /etc/issue.net
+      vars:
+        forwarding: "{{ 'yes' if basic | bool else 'no' }}"
+
+    # On the Red Hat family the algorithms come from the crypto area, which the basic profile leaves out.
+    - name: Check that the SSH server offers no weak algorithms and a post-quantum key exchange
+      ansible.builtin.assert:
+        that:
+          - sshd.stdout is not search('(?mi)^ciphers .*cbc')
+          - sshd.stdout is not search('(?mi)^macs .*(md5|sha1|ripemd|umac-64)')
+          - sshd.stdout is not search('(?mi)^kexalgorithms .*sha1')
+          - sshd.stdout is search('(?mi)^kexalgorithms .*(mlkem|sntrup)')
+        quiet: true
+      when: ansible_facts['os_family'] == 'Debian' or not (basic | bool or fips | bool)
+
+    - name: Check that the SSH server offers only the strict algorithms
+      ansible.builtin.assert:
+        that:
+          - sshd.stdout is not search('(?mi)^kexalgorithms .*(ecdh-sha2|diffie-hellman)')
+          - sshd.stdout is not search('(?mi)^ciphers .*ctr')
+          - sshd.stdout is search('(?mi)^macs [a-z0-9@.-]+-etm@openssh[.]com(,[a-z0-9@.-]+-etm@openssh[.]com)*$')
+        quiet: true
+      when:
+        - extreme | bool
+        - not fips | bool
+
+    - name: Check that the kernel runs in FIPS mode
+      ansible.builtin.assert:
+        that: fips | bool
+        quiet: true
+      when: hardening_fips_enabled | default(false) | bool
+
+    - name: Check the crypto policy
+      when:
+        - ansible_facts['os_family'] == 'RedHat'
+        - not basic | bool
+        - not fips | bool
+      block:
+        - name: Read the crypto policy
+          ansible.builtin.command: update-crypto-policies --show
+          register: crypto_policy
+          changed_when: false
+
+        - name: Find the crypto policy modules that the release ships
+          ansible.builtin.find:
+            paths: /usr/share/crypto-policies/policies/modules
+            patterns: "*.pmod"
+          register: crypto_modules
+
+        - name: Check that the policy has the modules of the profile that the release ships
+          ansible.builtin.assert:
+            that: crypto_policy.stdout | trim == (['DEFAULT'] + expected + ['HARDENING-SSH']) | join(':')
+            quiet: true
+          vars:
+            shipped: "{{ crypto_modules.files | map(attribute='path') | map('basename') | map('regex_replace', '[.]pmod$', '') | list }}"
+            expected: "{{ (['PQ', 'NO-SHA1'] if extreme | bool else ['PQ']) | select('in', shipped) | list }}"
+
+    - name: Try to log in as root over SSH without a key
+      ansible.builtin.command:
+        argv: "{{ ssh_command + ['root@127.0.0.1', 'true'] }}"
+      register: ssh_root
+      changed_when: false
+      failed_when: false
+
+    - name: Check that the running SSH server shows the banner and accepts public keys only
+      ansible.builtin.assert:
+        that:
+          - ssh_root.rc == 255
+          - "'Authorized users only' in ssh_root.stderr"
+          - "'Permission denied (publickey).' in ssh_root.stderr"
+        quiet: true
+
+    # Without supplementary groups and failed logins, so the playbook can run again on the same host.
+    - name: Create a user after the hardening
+      ansible.builtin.user:
+        name: "{{ test_user }}"
+        shell: /bin/bash
+        groups: ""
+        generate_ssh_key: true
+        ssh_key_type: "{{ test_key_type }}"
+        ssh_key_file: .ssh/id_{{ test_key_type }}
+
+    - name: Clear the failed logins of the user
+      ansible.builtin.command: faillock --user {{ test_user }} --reset
+      changed_when: false
+
+    - name: Authorize the key of the user
+      ansible.builtin.copy:
+        src: "{{ test_key }}.pub"
+        dest: /home/{{ test_user }}/.ssh/authorized_keys
+        remote_src: true
+        owner: "{{ test_user }}"
+        group: "{{ test_user }}"
+        mode: "0600"
+
+    - name: Log in as the user over SSH with the key
+      ansible.builtin.command:
+        argv: "{{ ssh_command + ['-i', test_key, test_user ~ '@127.0.0.1', login_probe] }}"
+      register: ssh_user
+      changed_when: false
+
+    # The basic profile leaves the umask and the idle timeout of the distribution.
+    - name: Check the umask, the idle timeout and the core dump limit of the login
+      ansible.builtin.assert:
+        that: >-
+          ssh_user.stdout_lines[-1] == '0' if basic | bool
+          else ssh_user.stdout_lines == (['0077', '600', '0'] if extreme | bool else ['0027', '900', '0'])
+        quiet: true
+
+    - name: Check the password ageing and the home directory of a new account
+      when: not basic | bool
+      block:
+        - name: Read the password ageing and the home directory of the user
+          ansible.builtin.command: "{{ item }}"
+          register: account
+          changed_when: false
+          loop:
+            - chage -l {{ test_user }}
+            - stat -c %a /home/{{ test_user }}
+            - useradd -D
+
+        - name: Check that a new account gets the password ageing and a private home directory
+          ansible.builtin.assert:
+            that:
+              - account.results[0].stdout is search('Maximum number of days between password change\s*:\s*365')
+              # shadow-utils 4.20, which Fedora 45 ships, dropped the minimum password age.
+              - >-
+                'Minimum number of days' not in account.results[0].stdout
+                or account.results[0].stdout is search('Minimum number of days between password change\s*:\s*1')
+              - account.results[1].stdout in ['700', '750']
+              - "'INACTIVE=30' in account.results[2].stdout_lines"
+            quiet: true
+
+    # The suffix makes the random password meet the four character classes that the role requires.
+    - name: Generate a password for the user
+      ansible.builtin.set_fact:
+        test_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=24, chars=['ascii_letters', 'digits']) }}_aB3"
+      no_log: true
+
+    - name: Set the password of the user
+      ansible.builtin.command: chpasswd
+      args:
+        stdin: "{{ test_user }}:{{ test_password }}"
+      changed_when: true
+      no_log: true
+
+    - name: Let the user run commands with sudo
+      ansible.builtin.copy:
+        content: |
+          {{ test_user }} ALL=(ALL) ALL
+        dest: /etc/sudoers.d/{{ test_user }}
+        owner: root
+        group: root
+        mode: "0440"
+        validate: visudo -cf %s
+
+    - name: Run sudo with the right password
+      ansible.builtin.command:
+        argv: "{{ sudo_command }}"
+        stdin: "{{ test_password }}"
+      changed_when: false
+      no_log: true
+
+    - name: Read which sudo implementation is installed
+      ansible.builtin.command: sudo --version
+      register: sudo_version
+      changed_when: false
+
+    # sudo-rs has no log file of its own.
+    - name: Read the sudo log
+      ansible.builtin.command: cat /var/log/sudo.log
+      register: sudo_log
+      changed_when: false
+      when: "'sudo-rs' not in sudo_version.stdout"
+
+    # sudo wraps a long log entry over several indented lines.
+    - name: Check that sudo logged the command
+      ansible.builtin.assert:
+        that: "sudo_log.stdout | regex_replace('\\n\\s+', ' ') is search(test_user ~ ' : .*COMMAND=\\S*true')"
+        quiet: true
+      when: "'sudo-rs' not in sudo_version.stdout"
+
+    # The basic profile leaves PAM, password quality and su as the distribution ships them.
+    - name: Check the lockout, su and the password quality
+      when: not basic | bool
+      block:
+        - name: Run sudo with a wrong password five times
+          ansible.builtin.command:
+            argv: "{{ sudo_command }}"
+            stdin: wrong
+          register: sudo_wrong
+          changed_when: false
+          failed_when: sudo_wrong.rc == 0
+          loop: "{{ range(5) | list }}"
+
+        - name: Run sudo with the right password while the account is locked
+          ansible.builtin.command:
+            argv: "{{ sudo_command }}"
+            stdin: "{{ test_password }}"
+          register: sudo_locked
+          changed_when: false
+          failed_when: sudo_locked.rc == 0
+          no_log: true
+
+        - name: Unlock the account
+          ansible.builtin.command: faillock --user {{ test_user }} --reset
+          changed_when: true
+
+        - name: Run sudo with the right password after the reset
+          ansible.builtin.command:
+            argv: "{{ sudo_command }}"
+            stdin: "{{ test_password }}"
+          changed_when: false
+          no_log: true
+
+        - name: Run su as a user outside the su group
+          ansible.builtin.command:
+            argv: "{{ su_command }}"
+            stdin: "{{ test_password }}"
+          register: su_denied
+          changed_when: false
+          failed_when: su_denied.rc == 0 or 'Permission denied' not in su_denied.stderr
+          no_log: true
+
+        - name: Add the user to the su group
+          ansible.builtin.user:
+            name: "{{ test_user }}"
+            groups: sugroup
+            append: true
+
+        - name: Run su as a member of the su group
+          ansible.builtin.command:
+            argv: "{{ su_command }}"
+            stdin: "{{ test_password }}"
+          changed_when: false
+          no_log: true
+
+        - name: Remove the password of the user
+          ansible.builtin.command:
+            argv:
+              - usermod
+              - --password
+              - ""
+              - "{{ test_user }}"
+          changed_when: true
+
+        - name: Read the password field of the user
+          ansible.builtin.getent:
+            database: shadow
+            key: "{{ test_user }}"
+
+        - name: Check that the password is empty
+          ansible.builtin.assert:
+            that: ansible_facts['getent_shadow'][test_user][0] == ''
+            quiet: true
+
+        # An empty stdin would leave sudo reading the stdin of the connection.
+        - name: Run sudo with the empty password
+          ansible.builtin.command:
+            argv: "{{ sudo_command }}"
+            stdin: "\n"
+            stdin_add_newline: false
+          register: sudo_empty
+          changed_when: false
+          failed_when: sudo_empty.rc == 0
+
+        - name: Install the tool that scores passwords
+          ansible.builtin.apt:
+            name: libpwquality-tools
+          when: ansible_facts['os_family'] == 'Debian'
+
+        - name: Score a password that is too short
+          ansible.builtin.command: pwscore
+          args:
+            stdin: Short-1a
+          register: pwscore
+          changed_when: false
+          failed_when: pwscore.rc == 0 or ('shorter than ' ~ (15 if extreme | bool else 14)) not in pwscore.stderr
+
+    # A dry run prints nothing for a module that is loaded already, as it can be in the kernel that containers share.
+    - name: Read the module configuration that modprobe uses
+      ansible.builtin.command: modprobe --showconfig
+      register: modprobe
+      changed_when: false
+
+    - name: Check that the modules cannot be loaded
+      ansible.builtin.assert:
+        that:
+          - ('install ' ~ item ~ ' /bin/false') in modprobe.stdout_lines
+          - ('blacklist ' ~ item) in modprobe.stdout_lines
+        quiet: true
+      loop:
+        - usb_storage
+        - bluetooth
+
+    - name: Read the kernel parameter file
+      ansible.builtin.command: cat /etc/sysctl.d/zz-hardening.conf
+      register: sysctl
+      changed_when: false
+
+    - name: Read whether the kernel has Yama
+      ansible.builtin.stat:
+        path: /proc/sys/kernel/yama
+      register: yama
+
+    # A kernel without Yama, such as that of Raspberry Pi OS, has no ptrace_scope; a container keeps the whole file.
+    - name: Check the kernel parameters
+      ansible.builtin.assert:
+        that: item in sysctl.stdout_lines
+        quiet: true
+      loop: >-
+        {{ expected
+           + (['kernel.yama.ptrace_scope = ' ~ (2 if extreme | bool else 1)] if yama.stat.exists or in_container | bool else [])
+           + (['kernel.io_uring_disabled = 2'] if extreme | bool else []) }}
+      vars:
+        expected:
+          - kernel.kptr_restrict = 2
+          - net.ipv4.conf.all.rp_filter = 1
+          - net.ipv4.ip_forward = 0
+          - net.ipv6.conf.all.forwarding = 0
+
+    - name: Read the state of systemd
+      ansible.builtin.command: "{{ item }}"
+      register: systemd
+      changed_when: false
+      failed_when: false
+      loop:
+        - systemctl is-enabled ctrl-alt-del.target
+        - systemctl show --property=CtrlAltDelBurstAction --value
+        - systemctl is-enabled auditd
+
+    - name: Check that Ctrl-Alt-Del is disabled and auditd starts at boot
+      ansible.builtin.assert:
+        that:
+          - systemd.results[0].stdout == 'masked'
+          - systemd.results[1].stdout == 'none'
+          - systemd.results[2].stdout == 'enabled'
+        quiet: true
+
+    - name: Read the live state of the kernel
+      ansible.builtin.command: "{{ item }}"
+      register: kernel
+      changed_when: false
+      loop:
+        - sysctl -n kernel.kptr_restrict kernel.dmesg_restrict net.ipv4.conf.all.rp_filter net.ipv4.ip_forward fs.suid_dumpable kernel.core_pattern
+        - auditctl -l
+        - systemctl is-active auditd
+        - auditctl -s
+      when: not in_container
+
+    - name: Check that the kernel parameters are applied and the audit rules are loaded
+      ansible.builtin.assert:
+        that:
+          - kernel.results[0].stdout_lines[:5] == ['2', '1', '1', '0', '0']
+          - "'apport' not in kernel.results[0].stdout_lines[5]"
+          - kernel.results[1].stdout_lines | select('search', '-F key=identity|-k identity') | list | length >= 5
+          - kernel.results[1].stdout_lines | select('search', 'key=perm_mod|-k perm_mod') | list | length >= 3
+          - kernel.results[2].stdout == 'active'
+          - ('enabled 2' in kernel.results[3].stdout_lines) == auditd_immutable | bool
+        quiet: true
+      when: not in_container
+
+    - name: Read the state of the firewall
+      ansible.builtin.command: "{{ 'ufw status' if ansible_facts['os_family'] == 'Debian' else 'firewall-cmd --state' }}"
+      register: firewall
+      changed_when: false
+      when: firewall_enabled | bool
+
+    - name: Check that the firewall is active
+      ansible.builtin.assert:
+        that: "firewall.stdout is search('^(Status: active|running)')"
+        quiet: true
+      when: firewall_enabled | bool
+
+    # A client in a network namespace reaches the host through a veth pair, as one on the network would, and tries
+    # the SSH port and a port where a service listens that the firewall has to block. The client runs through nsenter,
+    # because ip netns exec mounts a sysfs of its own, which a container inside another container may not do.
+    - name: Connect to the host through the firewall
+      ansible.builtin.shell: |
+        set -eu
+        python={{ ansible_facts['python']['executable'] | quote }}
+        client() { nsenter --net=/run/netns/hardening-verify "$@"; }
+        cleanup() {
+            kill "${listener:-}" 2>/dev/null || true
+            ip netns delete hardening-verify 2>/dev/null || true
+        }
+        trap cleanup EXIT
+        ip netns add hardening-verify
+        ip link add hardening-v0 type veth peer name hardening-v1 netns hardening-verify
+        ip address add 192.0.2.1/30 dev hardening-v0
+        ip link set hardening-v0 up
+        client ip address add 192.0.2.2/30 dev hardening-v1
+        client ip link set hardening-v1 up
+        "$python" -c '
+        import socket
+        server = socket.socket()
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("0.0.0.0", 9999))
+        server.listen(16)
+        server.settimeout(60)
+        while True:
+            server.accept()[0].close()
+        ' 2>/dev/null &
+        listener=$!
+        connect='
+        import socket, sys
+        try:
+            socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3).close()
+        except OSError:
+            print("closed")
+        else:
+            print("open")
+        '
+        for _ in $(seq 20); do
+            [ "$("$python" -c "$connect" 127.0.0.1 9999)" = open ] && break
+            sleep 0.5
+        done
+        echo "loopback $("$python" -c "$connect" 127.0.0.1 9999)"
+        echo "ssh $(client "$python" -c "$connect" 192.0.2.1 22)"
+        echo "other $(client "$python" -c "$connect" 192.0.2.1 9999)"
+      args:
+        executable: /bin/bash
+      register: firewall_probe
+      changed_when: false
+      when: firewall_enabled | bool
+
+    - name: Check that the firewall lets in SSH and blocks the other port
+      ansible.builtin.assert:
+        that: firewall_probe.stdout_lines == ['loopback open', 'ssh open', 'other closed']
+        fail_msg: "{{ firewall_probe.stdout_lines }}"
+        quiet: true
+      when: firewall_enabled | bool
+
+    - name: Read the kernel parameters that ufw loads
+      ansible.builtin.slurp:
+        src: /etc/ufw/sysctl.conf
+      register: ufw_sysctl
+      when:
+        - firewall_enabled | bool
+        - hardening_sysctl_enabled | default(true) | bool
+        - ansible_facts['os_family'] == 'Debian'
+
+    # Forwarding stays with the sysctl area, whose safety check protects routers.
+    - name: Check that ufw repeats the hardened kernel parameters but leaves forwarding alone
+      ansible.builtin.assert:
+        that:
+          - ufw_sysctl.content | b64decode is search('(?m)^net[.]ipv4[.]conf[.]all[.]log_martians = 1$')
+          - ufw_sysctl.content | b64decode is not search('(?m)^[^#]*forward')
+        quiet: true
+      when:
+        - firewall_enabled | bool
+        - hardening_sysctl_enabled | default(true) | bool
+        - ansible_facts['os_family'] == 'Debian'
+
+    - name: Check the automatic updates
+      when: updates_enabled | bool
+      block:
+        - name: Read the configuration and the timer of the automatic updates
+          ansible.builtin.command: "{{ item }}"
+          register: updates
+          changed_when: false
+          loop: "{{ checks[ansible_facts['os_family']] }}"
+          vars:
+            checks:
+              Debian:
+                - apt-config dump APT::Periodic::Unattended-Upgrade
+                - systemctl is-enabled apt-daily-upgrade.timer
+              RedHat:
+                - cat {{ '/etc/dnf/dnf5-plugins/automatic.conf' if ansible_facts['pkg_mgr'] == 'dnf5' else '/etc/dnf/automatic.conf' }}
+                - systemctl is-enabled {{ 'dnf5-automatic.timer' if ansible_facts['pkg_mgr'] == 'dnf5' else 'dnf-automatic.timer' }}
+
+        # CentOS Stream publishes no security advisories, so it gets all updates.
+        - name: Check that security updates are installed every day
+          ansible.builtin.assert:
+            that:
+              - >-
+                updates.results[0].stdout is search('Unattended-Upgrade "1"')
+                if ansible_facts['os_family'] == 'Debian'
+                else updates.results[0].stdout is search('(?m)^apply_updates = yes$')
+                and updates.results[0].stdout is search('(?m)^upgrade_type = ' ~ upgrade_type ~ '$')
+              - updates.results[1].stdout == 'enabled'
+            quiet: true
+          vars:
+            upgrade_type: "{{ 'default' if ansible_facts['distribution'] == 'CentOS' else 'security' }}"
+
+        - name: Read the package archives and the origins of the automatic updates
+          ansible.builtin.command: "{{ item }}"
+          register: apt_origins
+          changed_when: false
+          loop:
+            - apt-cache policy
+            - apt-config dump Unattended-Upgrade::Origins-Pattern
+          when: ansible_facts['os_family'] == 'Debian'
+
+        - name: Check that apt uses the archives of Raspberry Pi OS only where they were set up
+          ansible.builtin.assert:
+            that:
+              - >-
+                apt_origins.results[0].stdout
+                | regex_findall('(?m)^ +release (?:.*,)?o=(Raspberry Pi Foundation|Raspbian)(?:,|$)') | unique | sort
+                == raspberry_pi_origins
+              - >-
+                (apt_origins.results[1].stdout is search('"origin=(Raspberry Pi Foundation|Raspbian),'))
+                == (raspberry_pi_origins | length > 0)
+            quiet: true
+          when: ansible_facts['os_family'] == 'Debian'
+
+        - name: Check that the updates of the Raspberry Pi OS archives are installed too
+          ansible.builtin.assert:
+            that: ('"origin=' ~ item ~ ',codename=${distro_codename}"') in apt_origins.results[1].stdout
+            quiet: true
+          loop: "{{ raspberry_pi_origins }}"
+          when: ansible_facts['os_family'] == 'Debian'
+
+    - name: Check the file integrity checking
+      when: aide_enabled | bool
+      block:
+        - name: Read the AIDE database
+          ansible.builtin.stat:
+            path: "{{ '/var/lib/aide/aide.db' if ansible_facts['os_family'] == 'Debian' else '/var/lib/aide/aide.db.gz' }}"
+          register: aide_database
+
+        - name: Read the state of the daily AIDE check
+          ansible.builtin.command: systemctl is-enabled {{ timer }}  # noqa: command-instead-of-module
+          vars:
+            timer: "{{ 'dailyaidecheck.timer' if ansible_facts['os_family'] == 'Debian' else 'aide-check.timer' }}"
+          register: aide_timer
+          changed_when: false
+          failed_when: false
+
+        # Ubuntu 22.04 runs the daily check from cron.
+        - name: Look for the daily AIDE check in cron
+          ansible.builtin.stat:
+            path: /etc/cron.daily/aide
+          register: aide_cron
+
+        - name: Check that AIDE has a database and runs every day
+          ansible.builtin.assert:
+            that:
+              - aide_database.stat.exists
+              - aide_database.stat.size > 0
+              - aide_timer.stdout == 'enabled' or aide_cron.stat.exists
+            quiet: true
+
+    - name: Read the permissions of sensitive files
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+      register: files
+      loop:
+        - path: /etc/shadow
+          modes: ["0000", "0400", "0600", "0640"]
+        - path: /etc/ssh/sshd_config
+          modes: ["0600"]
+        - path: /etc/sudoers.d/hardening
+          modes: ["0440"]
+        - path: /etc/audit/rules.d/hardening.rules
+          modes: ["0640"]
+        - path: /etc/crontab
+          modes: ["0600"]
+          optional: true
+        - path: /etc/cron.d
+          modes: ["0700"]
+          optional: true
+      loop_control:
+        label: "{{ item.path }}"
+
+    # A server without cron has no cron files.
+    - name: Check the permissions of sensitive files
+      ansible.builtin.assert:
+        that: >-
+          item.stat.mode in item.item.modes if item.stat.exists
+          else item.item.optional | default(false)
+        quiet: true
+      loop: "{{ files.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Check that the journal is kept on disk
+      ansible.builtin.command: test -d /var/log/journal
+      changed_when: false
+
+    - name: Read the journald settings as journald reads them
+      ansible.builtin.command: systemd-analyze --no-pager cat-config systemd/journald.conf
+      register: journald_config
+      changed_when: false
+
+    - name: Check that the last storage setting that journald reads keeps the journal on disk
+      ansible.builtin.assert:
+        that: journald_config.stdout | regex_findall('(?m)^ *Storage *= *([a-z]*) *$') | last == 'persistent'
+        quiet: true
+
+# Runs the role again after changes that its checks have to catch or that it has to put right.
+- name: Run the role again after changes to the hardened host
+  ansible.builtin.import_playbook: checks.yml

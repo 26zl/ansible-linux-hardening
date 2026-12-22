@@ -1,0 +1,81 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+{# A 64-bit kernel also runs the 32-bit programs of its architecture: always on x86_64, and on aarch64 those of a 32-bit
+   userland, as on 32-bit Raspberry Pi OS. The 64-bit system calls of the newer architectures lack the oldest file
+   system calls, RISC-V and LoongArch also renameat, and the 32-bit ones of x86 and Arm have their own calls for
+   32-bit user IDs and 64-bit file sizes. #}
+{% set machine = ansible_facts['architecture'] %}
+{% set bits = ansible_facts['userspace_bits'] | string %}
+{% set arches = ['b64', 'b32'] if machine == 'x86_64' or (machine == 'aarch64' and bits == '32') else ['b' ~ bits] %}
+{% set legacy = {'b64': machine not in ['aarch64', 'loongarch64', 'riscv64'], 'b32': machine != 'riscv64'} %}
+{% set wide = {'b64': false, 'b32': machine is match('(x86_64|i[3-6]86|aarch64|arm)')} %}
+{% set renameat = machine not in ['loongarch64', 'riscv64'] %}
+{% set users = '-F auid>=1000 -F auid!=unset' %}
+
+# Date and time
+{% for arch in arches %}
+-a always,exit -F arch={{ arch }} -S adjtimex,settimeofday,clock_settime -k time-change
+{% endfor %}
+-w /etc/localtime -p wa -k time-change
+
+# Users, groups and passwords
+-w /etc/group -p wa -k identity
+-w /etc/passwd -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/security/opasswd -p wa -k identity
+
+# Host name and network configuration
+{% for arch in arches %}
+-a always,exit -F arch={{ arch }} -S sethostname,setdomainname -k system-locale
+{% endfor %}
+{% for path in ['/etc/hostname', '/etc/hosts', '/etc/issue', '/etc/issue.net'] + __hardening_auditd_network_paths %}
+-w {{ path }} -p wa -k system-locale
+{% endfor %}
+
+# Mandatory access control policy
+{% for path in __hardening_auditd_mac_paths %}
+-w {{ path }} -p wa -k MAC-policy
+{% endfor %}
+
+# Logins and sessions
+-w /var/log/lastlog -p wa -k logins
+-w /var/run/faillock -p wa -k logins
+-w /var/run/utmp -p wa -k session
+-w /var/log/wtmp -p wa -k session
+-w /var/log/btmp -p wa -k session
+
+# Permission and ownership changes
+{% for arch in arches %}
+-a always,exit -F arch={{ arch }} -S {{ 'chmod,' if legacy[arch] else '' }}fchmod,fchmodat {{ users }} -k perm_mod
+-a always,exit -F arch={{ arch }} -S {{ 'chown,lchown,' if legacy[arch] else '' }}fchown,fchownat{{ ',chown32,lchown32,fchown32' if wide[arch] else '' }} {{ users }} -k perm_mod
+-a always,exit -F arch={{ arch }} -S setxattr,lsetxattr,fsetxattr,removexattr,lremovexattr,fremovexattr {{ users }} -k perm_mod
+{% endfor %}
+
+# Denied attempts to open files
+{% for arch in arches %}
+{% for errno in ['EACCES', 'EPERM'] %}
+-a always,exit -F arch={{ arch }} -S {{ 'creat,open,' if legacy[arch] else '' }}openat,truncate,ftruncate{{ ',truncate64,ftruncate64' if wide[arch] else '' }} -F exit=-{{ errno }} {{ users }} -k access
+{% endfor %}
+{% endfor %}
+
+# Mounts and file deletion
+{% for arch in arches %}
+-a always,exit -F arch={{ arch }} -S mount {{ users }} -k mounts
+-a always,exit -F arch={{ arch }} -S {{ 'unlink,rename,' if legacy[arch] else '' }}unlinkat,{{ 'renameat,' if renameat else '' }}renameat2 {{ users }} -k delete
+{% endfor %}
+
+# sudo configuration and use
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d -p wa -k scope
+-w {{ hardening_sudo_log_file }} -p wa -k sudo_log_file
+
+# Kernel modules
+{% for arch in arches %}
+-a always,exit -F arch={{ arch }} -S init_module,finit_module,delete_module -k kernel_modules
+{% endfor %}
+-w /usr/bin/kmod -p x -k kernel_modules
+{% if hardening_auditd_immutable | bool %}
+
+# Rules stay locked until the next reboot
+-e 2
+{% endif %}

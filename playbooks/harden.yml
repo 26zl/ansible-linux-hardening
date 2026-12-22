@@ -1,0 +1,7 @@
+---
+- name: Harden Linux servers
+  hosts: "{{ hardening_hosts | default('all') }}"
+  become: true
+  gather_facts: false
+  roles:
+    - role: hardening

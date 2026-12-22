@@ -1,0 +1,35 @@
+---
+- name: Install the FIPS mode tools
+  ansible.builtin.package:
+    name:
+      - crypto-policies-scripts
+      - grubby
+    state: present
+  register: __hardening_fips_install
+
+- name: Enable FIPS mode for the next boot
+  when: not (ansible_check_mode and __hardening_fips_install is changed)
+  block:
+    - name: Read the crypto policy and the kernel options of the next boot
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - update-crypto-policies --show
+        - grubby --info=DEFAULT
+      register: __hardening_fips_state
+      changed_when: false
+      check_mode: false
+
+    # fips-mode-setup --check reports an inconsistent state until the reboot, so the two halves are read directly.
+    - name: Enable FIPS mode
+      ansible.builtin.command: fips-mode-setup --enable
+      changed_when: true
+      when: >-
+        not (__hardening_fips_state.results[0].stdout is match('FIPS')
+             and __hardening_fips_state.results[1].stdout is search('(?m)^args=.*\\bfips=1\\b'))
+
+    - name: Report the reboot that FIPS mode needs
+      ansible.builtin.debug:
+        msg: >-
+          The crypto policy is FIPS from now on, and sshd and other services use it once they reload or restart;
+          the kernel runs in FIPS mode from the next boot. The role does not reboot the host.
+      when: not ansible_check_mode

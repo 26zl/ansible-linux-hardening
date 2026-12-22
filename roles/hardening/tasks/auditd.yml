@@ -1,0 +1,88 @@
+---
+- name: Install the audit daemon
+  ansible.builtin.package:
+    name: "{{ __hardening_auditd_packages }}"
+    state: present
+  register: __hardening_auditd_install
+
+- name: Configure the audit daemon
+  when: not (ansible_check_mode and __hardening_auditd_install is changed)
+  block:
+    - name: Deploy the audit rules
+      ansible.builtin.template:
+        src: auditd.rules.j2
+        dest: /etc/audit/rules.d/hardening.rules
+        owner: root
+        group: root
+        mode: "0640"
+      notify: Load the audit rules
+
+    - name: Enable the audit daemon
+      ansible.builtin.service:
+        name: auditd
+        enabled: true
+        state: "{{ omit if __hardening_container else 'started' }}"
+
+    - name: Load the audit rules before anything else can fail
+      ansible.builtin.meta: flush_handlers
+
+# Compared with the rules in the kernel, so that rules deleted since the last run, or never loaded, are loaded again.
+# Locked rules stay as they are until the next reboot, which loads the file.
+- name: Check that the kernel has the audit rules
+  when:
+    - not __hardening_container
+    - not (ansible_check_mode and __hardening_auditd_install is changed)
+  vars:
+    __hardening_auditd_locked: "{{ __hardening_auditd_status.stdout is search('(?m)^enabled 2$') }}"
+    # Prints the role's rules that the kernel lacks, compared rule by rule. Other files may load rules with the same
+    # keys, so a count of rules per key would not see a rule of the role that is gone. A script of the role and not a
+    # filter plugin of the collection, which a run from a checkout, as in an AAP project, does not find.
+    __hardening_auditd_compare: "audit_rules_missing.py {{ lookup('ansible.builtin.template', 'auditd.rules.j2') | b64encode }}"
+  block:
+    - name: Read whether the audit rules are locked
+      ansible.builtin.command: auditctl -s
+      register: __hardening_auditd_status
+      changed_when: false
+      check_mode: false
+
+    - name: Compare the loaded audit rules with the role's
+      ansible.builtin.script:
+        cmd: "{{ __hardening_auditd_compare }}"
+        executable: "{{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
+      register: __hardening_auditd_missing
+      changed_when: false
+      check_mode: false
+
+    - name: Load the audit rules again
+      ansible.builtin.command: augenrules --load
+      register: __hardening_auditd_reload
+      changed_when: true
+      failed_when:
+        - __hardening_auditd_reload.rc != 0
+        - "'immutable' not in __hardening_auditd_reload.stdout ~ __hardening_auditd_reload.stderr"
+      when:
+        - not __hardening_auditd_locked | bool
+        - __hardening_auditd_missing.stdout_lines | length > 0
+
+    - name: Compare the loaded audit rules again
+      ansible.builtin.script:
+        cmd: "{{ __hardening_auditd_compare }}"
+        executable: "{{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
+      register: __hardening_auditd_still_missing
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - not __hardening_auditd_locked | bool
+
+    - name: Check that the kernel has the audit rules now
+      ansible.builtin.assert:
+        that: __hardening_auditd_still_missing.stdout_lines | length == 0
+        fail_msg: >-
+          The kernel lacks these audit rules of the role, also after augenrules --load:
+          {{ __hardening_auditd_still_missing.stdout_lines | join('; ') }}.
+          Another file in /etc/audit/rules.d may delete them or stop the loading with an error, which
+          augenrules --load prints.
+        quiet: true
+      when:
+        - not ansible_check_mode
+        - not __hardening_auditd_locked | bool

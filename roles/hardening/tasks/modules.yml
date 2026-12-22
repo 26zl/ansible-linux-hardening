@@ -1,0 +1,36 @@
+---
+- name: Disable unused kernel modules
+  ansible.builtin.template:
+    src: modprobe.conf.j2
+    dest: /etc/modprobe.d/hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+
+# modprobe cannot block a module that is built into the kernel, such as usb-storage in the kernel of Raspberry Pi OS.
+- name: Read the modules that the kernel has built in
+  ansible.builtin.slurp:
+    src: /lib/modules/{{ ansible_facts['kernel'] }}/modules.builtin
+  register: __hardening_modules_builtin
+  failed_when: false
+  when: not __hardening_container
+
+- name: Name the modules that stay available because the kernel has them built in
+  ansible.builtin.debug:
+    msg: >-
+      The kernel has {{ __hardening_modules_unblockable }} built in, which the modprobe settings of the role cannot
+      block.
+  vars:
+    # The kernel writes - as _ in module names.
+    __hardening_modules_builtin_names: >-
+      {{ (__hardening_modules_builtin.content | default('') | b64decode).splitlines()
+         | map('basename') | map('regex_replace', '[.]ko$', '') | map('replace', '-', '_') | list }}
+    __hardening_modules_unblockable: >-
+      {%- set result = namespace(modules=[]) -%}
+      {%- for module in hardening_modules_disabled if module | replace('-', '_') in __hardening_modules_builtin_names -%}
+      {%-   set result.modules = result.modules + [module] -%}
+      {%- endfor -%}
+      {{ result.modules | join(', ') }}
+  when:
+    - not __hardening_container
+    - __hardening_modules_unblockable | length > 0

@@ -1,0 +1,7 @@
+---
+galaxy_info:
+  author: 26zl
+  description: Scores a Linux server with Lynis and kernel-hardening-checker
+  license: MIT
+  min_ansible_version: "2.16"
+dependencies: []

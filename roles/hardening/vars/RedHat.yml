@@ -1,0 +1,26 @@
+---
+__hardening_ssh_service: sshd
+__hardening_pwquality_package: libpwquality
+__hardening_pam_auth_files:
+  - /etc/pam.d/system-auth
+  - /etc/pam.d/password-auth
+__hardening_pam_password_files:
+  - /etc/pam.d/system-auth
+  - /etc/pam.d/password-auth
+__hardening_pam_rewrite_command: authselect select <profile> with-faillock --force
+__hardening_pam_nullok_command: authselect enable-feature without-nullok
+__hardening_auditd_packages:
+  - audit
+__hardening_auditd_network_paths:
+  - /etc/NetworkManager
+  - /etc/sysconfig/network
+  - /etc/sysconfig/network-scripts
+__hardening_auditd_mac_paths:
+  - /etc/selinux
+  - /usr/share/selinux
+__hardening_firewall_package: firewalld
+__hardening_updates_package: "{{ 'dnf5-plugin-automatic' if ansible_facts['pkg_mgr'] == 'dnf5' else 'dnf-automatic' }}"
+# With dnf5, dnf-automatic.timer is an alias, for which systemctl is-enabled does not report the state of the timer.
+__hardening_updates_timers:
+  - "{{ 'dnf5-automatic.timer' if ansible_facts['pkg_mgr'] == 'dnf5' else 'dnf-automatic.timer' }}"
+__hardening_dnf_automatic_conf: "{{ '/etc/dnf/dnf5-plugins/automatic.conf' if ansible_facts['pkg_mgr'] == 'dnf5' else '/etc/dnf/automatic.conf' }}"

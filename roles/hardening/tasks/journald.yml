@@ -1,0 +1,54 @@
+---
+- name: Read the journald settings as journald reads them
+  ansible.builtin.command: systemd-analyze --no-pager cat-config systemd/journald.conf
+  register: __hardening_journald_config
+  changed_when: false
+  check_mode: false
+
+# journald reads its drop-in files in the order of their names, whatever their directory, and the last setting wins.
+- name: Check that no other journald setting keeps the journal off the disk
+  ansible.builtin.assert:
+    that: __hardening_journald_override | length == 0
+    fail_msg: >-
+      {{ __hardening_journald_override }}, which journald reads after the role's
+      /etc/systemd/journald.conf.d/hardening.conf, so the journal would not be kept on disk. Remove that setting,
+      or set hardening_journald_enabled to false to leave the journal as it is.
+    quiet: true
+  vars:
+    __hardening_journald_override: >-
+      {%- set state = namespace(file='', last='') -%}
+      {%- for line in __hardening_journald_config.stdout_lines -%}
+      {%-   if line is match('# /[^ ]+$') -%}
+      {%-     set state.file = line[2:] -%}
+      {%-   elif line is match(' *Storage *=') and state.file is search('[.]conf[.]d/')
+                 and state.file | basename > 'hardening.conf' -%}
+      {%-     set state.last = state.file ~ ' sets Storage=' ~ line.split('=', 1)[1] | trim -%}
+      {%-   endif -%}
+      {%- endfor -%}
+      {{ '' if state.last is search('=persistent$') else state.last }}
+
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  register: __hardening_journald_dir
+
+- name: Keep the journal on disk and compressed
+  ansible.builtin.copy:
+    content: |
+      # Managed by Ansible: gh_26zl.linux_hardening
+      [Journal]
+      Storage=persistent
+      Compress=yes
+    dest: /etc/systemd/journald.conf.d/hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart journald
+  when: not (ansible_check_mode and __hardening_journald_dir is changed)
+
+- name: Restart journald before anything else can fail
+  ansible.builtin.meta: flush_handlers

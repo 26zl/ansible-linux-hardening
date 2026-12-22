@@ -1,0 +1,192 @@
+---
+- name: Set the password ageing and umask defaults
+  ansible.builtin.lineinfile:
+    path: /etc/login.defs
+    regexp: "^\\s*{{ item.key }}\\s"
+    line: "{{ item.key }} {{ item.value }}"
+  loop: "{{ __hardening_login_defs | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Lock new accounts once their password has expired
+  ansible.builtin.lineinfile:
+    path: /etc/default/useradd
+    regexp: "^#?\\s*INACTIVE="
+    line: "INACTIVE={{ hardening_password_inactive_days }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Set the umask and idle timeout of login shells
+  ansible.builtin.template:
+    src: profile.sh.j2
+    dest: /etc/profile.d/hardening.sh
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Install the password quality module
+  ansible.builtin.package:
+    name: "{{ __hardening_pwquality_package }}"
+    state: present
+  register: __hardening_pwquality_install
+
+# libpwquality reads pwquality.conf after the files in pwquality.conf.d, so its values win over a drop-in.
+- name: Require long and complex passwords
+  ansible.builtin.lineinfile:
+    path: /etc/security/pwquality.conf
+    regexp: "^#?\\s*{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+  loop:
+    - key: minlen
+      value: "{{ hardening_password_min_length }}"
+    - key: minclass
+      value: "{{ hardening_password_min_classes }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: not (ansible_check_mode and __hardening_pwquality_install is changed)
+
+- name: Configure the lockout after failed logins
+  ansible.builtin.lineinfile:
+    path: /etc/security/faillock.conf
+    regexp: "^#?\\s*{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - key: deny
+      value: "{{ hardening_faillock_deny }}"
+    - key: unlock_time
+      value: "{{ hardening_faillock_unlock_time }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+- name: Check for the required faillock calls in the PAM stack
+  ansible.builtin.script:
+    cmd: "pam_faillock.py {{ __hardening_pam_auth_files | map('quote') | join(' ') }}"
+    executable: "{{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
+  register: __hardening_faillock_missing
+  changed_when: false
+  check_mode: false
+
+- name: Enable the lockout with pam-auth-update
+  ansible.builtin.import_tasks: faillock_debian.yml
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Enable the lockout with authselect
+  ansible.builtin.import_tasks: faillock_redhat.yml
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: Read the PAM stack again
+  ansible.builtin.script:
+    cmd: "pam_faillock.py {{ __hardening_pam_auth_files | map('quote') | join(' ') }}"
+    executable: "{{ ansible_facts['python']['executable'] | default('/usr/bin/python3') }}"
+  register: __hardening_faillock_result
+  changed_when: false
+  check_mode: false
+  when:
+    - __hardening_faillock_missing.stdout_lines | length > 0
+    - not ansible_check_mode
+
+- name: Verify the faillock calls after configuration
+  ansible.builtin.assert:
+    that: __hardening_faillock_result.stdout_lines | length == 0
+    fail_msg: >-
+      {{ __hardening_faillock_result.stdout_lines | join(' and ') }} needs pam_faillock authfail
+      and either preauth or authsucc in its auth stack. Correct the PAM stack or regenerate it with
+      "{{ __hardening_pam_rewrite_command }}", then run the role again.
+    quiet: true
+  when:
+    - __hardening_faillock_missing.stdout_lines | length > 0
+    - not ansible_check_mode
+
+# The profile belongs to libpam-runtime, whose updates bring nullok back until the role runs again.
+- name: Remove nullok from the pam_unix profile of pam-auth-update
+  ansible.builtin.replace:
+    path: /usr/share/pam-configs/unix
+    regexp: '^(.*\bpam_unix\.so\b.*?)\s+nullok\b'
+    replace: '\1'
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Check whether the PAM stack accepts empty passwords
+  ansible.builtin.command:
+    argv: "{{ ['grep', '-l', '-E', '-e', __hardening_pam_nullok_line] + __hardening_pam_auth_files }}"
+  register: __hardening_nullok
+  changed_when: false
+  failed_when: __hardening_nullok.rc > 1
+  check_mode: false
+
+- name: Refuse empty passwords
+  when: __hardening_nullok.stdout_lines | length > 0
+  block:
+    - name: Check whether the PAM files still match the authselect profile
+      ansible.builtin.command: authselect check
+      register: __hardening_nullok_authselect
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: ansible_facts['os_family'] == 'RedHat'
+
+    - name: Rewrite the PAM stack without nullok
+      ansible.builtin.command: "{{ __hardening_pam_nullok_command }}"
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+      changed_when: true
+      when: __hardening_nullok_authselect.rc | default(0) == 0
+
+    - name: Read the PAM stack again for nullok
+      ansible.builtin.command:
+        argv: "{{ ['grep', '-l', '-E', '-e', __hardening_pam_nullok_line] + __hardening_pam_auth_files }}"
+      register: __hardening_nullok_result
+      changed_when: false
+      failed_when: __hardening_nullok_result.rc > 1
+      when: not ansible_check_mode
+
+    - name: Check that the PAM stack refuses empty passwords
+      ansible.builtin.assert:
+        that: __hardening_nullok_result.stdout_lines | length == 0
+        fail_msg: >-
+          pam_unix still accepts empty passwords in {{ __hardening_nullok_result.stdout_lines | join(' and ') }},
+          because the PAM files of this host were edited by hand and are not replaced. Remove nullok
+          from them yourself, or have them rewritten with "{{ __hardening_pam_rewrite_command }}", and
+          run the role again.
+        quiet: true
+      when: not ansible_check_mode
+
+# grep -L prints the files that lack the module.
+- name: Check whether the PAM stack checks new passwords
+  ansible.builtin.command:
+    argv: "{{ ['grep', '-L', '-E', '-e', __hardening_pam_pwquality_line] + __hardening_pam_password_files }}"
+  register: __hardening_pwquality_missing
+  changed_when: false
+  failed_when: __hardening_pwquality_missing.rc > 1
+  check_mode: false
+  when: not (ansible_check_mode and __hardening_pwquality_install is changed)
+
+- name: Check that the password rules apply
+  ansible.builtin.assert:
+    that: __hardening_pwquality_missing.stdout_lines | length == 0
+    fail_msg: >-
+      pam_pwquality is missing from {{ __hardening_pwquality_missing.stdout_lines | join(' and ') }},
+      because the PAM files of this host were edited by hand and are not replaced, so the password
+      rules do not apply. Add pam_pwquality to them yourself, or have them rewritten with
+      "{{ __hardening_pam_rewrite_command }}", and run the role again.
+    quiet: true
+  when: not (ansible_check_mode and __hardening_pwquality_install is changed)
+
+- name: Create the group that may use su
+  ansible.builtin.group:
+    name: "{{ hardening_su_group }}"
+    state: present
+  when: hardening_su_restrict | bool
+
+- name: Restrict su to the members of that group
+  ansible.builtin.lineinfile:
+    path: /etc/pam.d/su
+    regexp: '^#?\s*auth\s+required\s+pam_wheel\.so'
+    line: "auth required pam_wheel.so use_uid group={{ hardening_su_group }}"
+    insertafter: '^auth\s+sufficient\s+pam_rootok\.so'
+  when: hardening_su_restrict | bool

@@ -1,0 +1,40 @@
+---
+# Rules are added before the policy and the start, so the SSH port is never closed in between.
+- name: Allow the configured ports
+  ansible.builtin.command: "ufw allow {{ item | replace('-', ':') }}"
+  register: __hardening_ufw_allow
+  changed_when: "'Skipping' not in __hardening_ufw_allow.stdout"
+  loop: "{{ hardening_firewall_allowed_ports }}"
+
+- name: Deny incoming connections by default
+  ansible.builtin.lineinfile:
+    path: /etc/default/ufw
+    regexp: "^DEFAULT_INPUT_POLICY="
+    line: DEFAULT_INPUT_POLICY="DROP"
+  notify: Reload ufw
+
+# ufw loads this file whenever it starts, and its defaults turn martian logging and SYN cookies off again.
+# Forwarding stays with the sysctl area and its safety check.
+- name: Repeat the hardened kernel parameters in the file that ufw loads
+  ansible.builtin.blockinfile:
+    path: /etc/ufw/sysctl.conf
+    # Double quotes, so that YAML turns \n into the line break between the parameters.
+    block: "{{ __hardening_sysctl_all | dict2items | rejectattr('key', 'search', '(^net[.]ipv4[.]ip_forward|[.]forwarding)$')
+               | items2dict | dictsort | map('join', ' = ') | join('\n') }}"
+    marker: "# {mark} gh_26zl.linux_hardening"
+  notify: Reload ufw
+  when: hardening_sysctl_enabled | bool
+
+- name: Read the state of ufw
+  ansible.builtin.command: ufw status
+  register: __hardening_ufw_status
+  changed_when: false
+  check_mode: false
+
+- name: Enable ufw
+  ansible.builtin.command: ufw --force enable
+  changed_when: true
+  when: "'Status: active' not in __hardening_ufw_status.stdout"
+
+- name: Reload ufw before anything else can fail
+  ansible.builtin.meta: flush_handlers

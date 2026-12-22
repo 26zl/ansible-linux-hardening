@@ -1,0 +1,82 @@
+---
+- name: Install AIDE
+  ansible.builtin.package:
+    name: aide
+    state: present
+  register: __hardening_aide_install
+
+- name: Configure AIDE
+  when: not (ansible_check_mode and __hardening_aide_install is changed)
+  block:
+    - name: Look for the timer of the daily AIDE check
+      ansible.builtin.stat:
+        path: /usr/lib/systemd/system/aide-check.timer
+      register: __hardening_aide_timer
+
+    # Amazon Linux 2023 ships none, so it gets the units that Fedora and RHEL ship.
+    - name: Add the daily AIDE check
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/{{ item.name }}
+        content: "{{ item.content }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - name: aide-check.service
+          content: |
+            # Managed by Ansible: gh_26zl.linux_hardening
+            [Unit]
+            Description=Check file integrity with AIDE
+
+            [Service]
+            Type=oneshot
+            ExecStart=/usr/sbin/aide --check
+            Nice=19
+            IOSchedulingClass=idle
+        - name: aide-check.timer
+          content: |
+            # Managed by Ansible: gh_26zl.linux_hardening
+            [Unit]
+            Description=Daily file integrity check with AIDE
+
+            [Timer]
+            OnCalendar=daily
+            RandomizedDelaySec=1h
+            Persistent=true
+
+            [Install]
+            WantedBy=timers.target
+      loop_control:
+        label: "{{ item.name }}"
+      register: __hardening_aide_units
+      when: not __hardening_aide_timer.stat.exists
+
+    - name: Enable the daily AIDE check
+      ansible.builtin.systemd_service:
+        name: aide-check.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ __hardening_aide_units is changed }}"
+      when: not (ansible_check_mode and __hardening_aide_units is changed)
+
+    # Handlers of the other areas still write files, which the first check would then report.
+    - name: Apply the changes of the other areas before the database is created
+      ansible.builtin.meta: flush_handlers
+
+    - name: Look for the AIDE database
+      ansible.builtin.stat:
+        path: /var/lib/aide/aide.db.gz
+      register: __hardening_aide_database
+
+    # raw copies no module to the host, whose temporary files the database would hold and the first check report as removed.
+    - name: Create the AIDE database
+      ansible.builtin.raw: aide --init
+      changed_when: true
+      when: not __hardening_aide_database.stat.exists
+
+    # aide --check reads only the database under its final name.
+    - name: Put the new AIDE database in place
+      ansible.builtin.command: mv /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz
+      args:
+        creates: /var/lib/aide/aide.db.gz
+        removes: /var/lib/aide/aide.db.new.gz

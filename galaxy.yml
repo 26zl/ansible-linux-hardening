@@ -1,0 +1,64 @@
+---
+namespace: gh_26zl
+name: linux_hardening
+version: 1.0.0
+readme: README.md
+authors:
+  - 26zl
+description: >-
+  Hardens Linux servers, based on the CIS Benchmarks and DISA STIGs. Supports Debian, Ubuntu,
+  Raspberry Pi OS, Proxmox VE, RHEL, Rocky Linux, AlmaLinux, CentOS Stream, Oracle Linux, Fedora
+  and Amazon Linux.
+license:
+  - MIT
+tags:
+  - security
+  - linux
+  - infrastructure
+  - hardening
+  - cis
+  - stig
+  - ssh
+  - sysctl
+  - auditd
+  - compliance
+  - firewall
+  - fips
+  - aide
+  - raspberrypi
+  - proxmox
+  - debian
+  - ubuntu
+  - rhel
+dependencies: {}
+repository: https://github.com/26zl/ansible-linux-hardening
+documentation: https://github.com/26zl/ansible-linux-hardening#readme
+homepage: https://github.com/26zl/ansible-linux-hardening
+issues: https://github.com/26zl/ansible-linux-hardening/issues
+build_ignore:
+  - .ansible
+  - .ansible-lint
+  - .cache
+  - .editorconfig
+  - .env
+  - .env.*
+  - .gitattributes
+  - .github
+  - .gitignore
+  - .ruff_cache
+  - .venv
+  - .yamllint
+  - ansible-navigator.log
+  - ansible.cfg
+  - context
+  - extensions
+  - group_vars
+  - host_vars
+  - inventory.ini
+  - inventory.yml
+  - inventory.yaml
+  - tests
+  - "*-artifact-*.json"
+  - "*.qcow2"
+  - "*.retry"
+  - "*.tar.gz"

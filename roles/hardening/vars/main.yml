@@ -1,0 +1,127 @@
+---
+__hardening_min_versions:
+  AlmaLinux: 9
+  Amazon: 2023
+  CentOS: 9
+  Debian: 12
+  Fedora: 44
+  OracleLinux: 9
+  RedHat: 9
+  Rocky: 9
+  Ubuntu: 22
+
+__hardening_container_types:
+  - container
+  - containerd
+  - docker
+  - lxc
+  - openvz
+  - podman
+  - systemd-nspawn
+
+# Containers share the host kernel, so kernel state is written to disk but never applied from inside one.
+__hardening_container: >-
+  {{ ansible_facts['virtualization_role'] == 'guest'
+     and ansible_facts['virtualization_type'] in __hardening_container_types }}
+
+# The SSH allow lists as regular expressions. sshd patterns know * and ?; the host part of user@host is not checked.
+__hardening_ssh_user_regex: >-
+  ^({{ hardening_ssh_allow_users | map('split', '@') | map('first') | map('regex_escape')
+       | map('replace', '\*', '.*') | map('replace', '\?', '.') | join('|') }})$
+__hardening_ssh_group_regex: >-
+  ^({{ hardening_ssh_allow_groups | map('regex_escape')
+       | map('replace', '\*', '.*') | map('replace', '\?', '.') | join('|') }})$
+
+# A host that forwards packets keeps the forwarding parameters that it has. IPv6 forwarding switched on where
+# only IPv4 is forwarded would make the kernel ignore router advertisements, and the host would lose its IPv6 route.
+__hardening_forwarding: >-
+  {{ {} if hardening_ip_forwarding | bool
+     else {'net.ipv4.ip_forward': 0, 'net.ipv6.conf.all.forwarding': 0} }}
+
+__hardening_profile_sysctl:
+  basic: {}
+  recommended: {}
+  extreme:
+    kernel.io_uring_disabled: 2
+    kernel.yama.ptrace_scope: 2
+
+# A parameter set to null in hardening_sysctl_overrides is left out, so the kernel keeps its own value.
+__hardening_sysctl_all: >-
+  {{ hardening_sysctl_settings
+     | combine(__hardening_profile_sysctl[hardening_profile], __hardening_forwarding, hardening_sysctl_overrides)
+     | dict2items | rejectattr('value', 'none') | items2dict }}
+
+# Prints each kernel parameter, given in dotted form, whose file under /proc/sys does not exist.
+__hardening_sysctl_absent_script: >-
+  for key in "$@"; do [ -e "/proc/sys/$(printf '%s' "$key" | tr . /)" ] || printf '%s\n' "$key"; done
+
+# Parameters of a feature that the kernel was built without, such as Yama on Raspberry Pi OS. A container sees the
+# parameters of its host's kernel, some hidden by its own network namespace, and keeps the whole file.
+__hardening_sysctl_missing: >-
+  {{ [] if __hardening_container else __hardening_sysctl_absent.stdout_lines | default([]) }}
+
+# A kernel booted with ipv6.disable=1 has no net.ipv6 tree.
+__hardening_sysctl: >-
+  {{ (__hardening_sysctl_all if __hardening_ipv6.stat.exists
+      else __hardening_sysctl_all | dict2items | rejectattr('key', 'match', 'net[.]ipv6[.]') | items2dict)
+     | dict2items | rejectattr('key', 'in', __hardening_sysctl_missing) | items2dict }}
+
+# The archives of Raspberry Pi OS that apt uses: the Raspberry Pi archive, and on the 32-bit system the Raspbian one.
+__hardening_raspberry_pi_origins: >-
+  {{ __hardening_apt_policy.stdout | default('')
+     | regex_findall('(?m)^ +release (?:.*,)?o=(Raspberry Pi Foundation|Raspbian)(?:,|$)') | unique | sort }}
+
+# The format in which sysctl prints a parameter.
+__hardening_sysctl_lines: "{{ __hardening_sysctl | dictsort | map('join', ' = ') | list }}"
+
+# fips-mode-setup exists on the version 9 family and Amazon Linux 2023; later releases enable FIPS mode during installation.
+__hardening_fips_supported: >-
+  {{ not __hardening_container
+     and ansible_facts['os_family'] == 'RedHat'
+     and (ansible_facts['distribution'] == 'Amazon'
+          or (ansible_facts['distribution'] != 'Fedora' and ansible_facts['distribution_major_version'] == '9')) }}
+
+__hardening_crypto_module: HARDENING-SSH
+
+# Under /run, because a boot starts the SSH server with the configuration on disk.
+__hardening_sshd_reload_marker: /run/hardening-sshd-reload-pending
+
+# PAM ignores everything after a #, including trailing comments.
+__hardening_pam_pwquality_line: '^[[:space:]]*-?password[[:space:]][^#]*[[:space:]/]pam_pwquality[.]so([[:space:]#]|$)'
+__hardening_pam_nullok_line: '^[^#]*[[:space:]]nullok([[:space:]#]|$)'
+
+__hardening_login_defs:
+  PASS_MAX_DAYS: "{{ hardening_password_max_days }}"
+  PASS_MIN_DAYS: "{{ hardening_password_min_days }}"
+  PASS_WARN_AGE: "{{ hardening_password_warn_age }}"
+  UMASK: "{{ hardening_umask }}"
+
+__hardening_file_modes:
+  - path: /etc/passwd
+    mode: u-x,go-wx
+  - path: /etc/passwd-
+    mode: u-x,go-wx
+  - path: /etc/group
+    mode: u-x,go-wx
+  - path: /etc/group-
+    mode: u-x,go-wx
+  - path: /etc/shadow
+    mode: u-x,g-wx,o-rwx
+  - path: /etc/shadow-
+    mode: u-x,g-wx,o-rwx
+  - path: /etc/gshadow
+    mode: u-x,g-wx,o-rwx
+  - path: /etc/gshadow-
+    mode: u-x,g-wx,o-rwx
+  - path: /etc/crontab
+    mode: go-rwx
+  - path: /etc/cron.d
+    mode: go-rwx
+  - path: /etc/cron.hourly
+    mode: go-rwx
+  - path: /etc/cron.daily
+    mode: go-rwx
+  - path: /etc/cron.weekly
+    mode: go-rwx
+  - path: /etc/cron.monthly
+    mode: go-rwx

@@ -1,0 +1,158 @@
+---
+# Every variable is described in meta/argument_specs.yml.
+
+# basic, recommended or extreme; the defaults that differ between the profiles follow it.
+hardening_profile: recommended
+
+hardening_packages_enabled: true
+hardening_sysctl_enabled: true
+hardening_modules_enabled: true
+hardening_coredump_enabled: true
+hardening_ctrl_alt_del_enabled: true
+hardening_auth_enabled: "{{ hardening_profile != 'basic' }}"
+hardening_sudo_enabled: true
+hardening_banner_enabled: true
+hardening_crypto_enabled: "{{ hardening_profile != 'basic' }}"
+hardening_ssh_enabled: true
+hardening_auditd_enabled: true
+hardening_journald_enabled: true
+hardening_permissions_enabled: true
+# Off below extreme, because each needs a decision per host: the firewall blocks every service whose port is not listed.
+hardening_firewall_enabled: "{{ hardening_profile == 'extreme' }}"
+hardening_updates_enabled: "{{ hardening_profile == 'extreme' }}"
+hardening_aide_enabled: "{{ hardening_profile == 'extreme' }}"
+hardening_fips_enabled: false
+
+hardening_safety_checks: true
+
+hardening_packages_absent:
+  - inetutils-telnet
+  - inetutils-telnetd
+  - nis
+  - prelink
+  - rsh
+  - rsh-client
+  - rsh-redone-client
+  - rsh-redone-server
+  - rsh-server
+  - talk
+  - talk-server
+  - talkd
+  - telnet
+  - telnet-server
+  - telnetd
+  - ypbind
+  - ypserv
+
+hardening_ip_forwarding: false
+# The extreme profile adds kernel.io_uring_disabled = 2 and kernel.yama.ptrace_scope = 2.
+hardening_sysctl_settings:
+  dev.tty.ldisc_autoload: 0
+  dev.tty.legacy_tiocsti: 0
+  fs.protected_fifos: 2
+  fs.protected_hardlinks: 1
+  fs.protected_regular: 2
+  fs.protected_symlinks: 1
+  fs.suid_dumpable: 0
+  kernel.core_uses_pid: 1
+  kernel.dmesg_restrict: 1
+  kernel.kptr_restrict: 2
+  kernel.randomize_va_space: 2
+  kernel.sysrq: 0
+  kernel.unprivileged_bpf_disabled: 1
+  kernel.yama.ptrace_scope: 1
+  net.core.bpf_jit_harden: 2
+  net.ipv4.conf.all.accept_redirects: 0
+  net.ipv4.conf.all.accept_source_route: 0
+  net.ipv4.conf.all.log_martians: 1
+  net.ipv4.conf.all.rp_filter: 1
+  net.ipv4.conf.all.secure_redirects: 0
+  net.ipv4.conf.all.send_redirects: 0
+  net.ipv4.conf.default.accept_redirects: 0
+  net.ipv4.conf.default.accept_source_route: 0
+  net.ipv4.conf.default.log_martians: 1
+  net.ipv4.conf.default.rp_filter: 1
+  net.ipv4.conf.default.secure_redirects: 0
+  net.ipv4.conf.default.send_redirects: 0
+  net.ipv4.icmp_echo_ignore_broadcasts: 1
+  net.ipv4.icmp_ignore_bogus_error_responses: 1
+  net.ipv4.tcp_syncookies: 1
+  net.ipv6.conf.all.accept_redirects: 0
+  net.ipv6.conf.all.accept_source_route: 0
+  net.ipv6.conf.default.accept_redirects: 0
+  net.ipv6.conf.default.accept_source_route: 0
+hardening_sysctl_overrides: {}
+
+hardening_modules_disabled:
+  - appletalk
+  - atm
+  - ax25
+  - bluetooth
+  - btusb
+  - can
+  - cramfs
+  - dccp
+  - firewire-core
+  - freevxfs
+  - hfs
+  - hfsplus
+  - ieee802154_socket
+  - jffs2
+  - n_hdlc
+  - netrom
+  - rds
+  - rose
+  - sctp
+  - tipc
+  - usb-storage
+  - vivid
+  - x25
+
+hardening_password_max_days: 365
+hardening_password_min_days: 1
+hardening_password_warn_age: 7
+hardening_password_inactive_days: 30
+hardening_password_min_length: "{{ 15 if hardening_profile == 'extreme' else 14 }}"
+hardening_password_min_classes: 4
+hardening_faillock_deny: "{{ 3 if hardening_profile == 'extreme' else 5 }}"
+hardening_faillock_unlock_time: 900
+hardening_umask: "{{ '077' if hardening_profile == 'extreme' else '027' }}"
+hardening_shell_timeout: "{{ 600 if hardening_profile == 'extreme' else 900 }}"
+hardening_su_restrict: true
+hardening_su_group: sugroup
+
+hardening_sudo_log_file: /var/log/sudo.log
+
+hardening_banner_text: |
+  Authorized users only. Access to this system is logged and monitored.
+  Unauthorized access is prohibited and may be prosecuted.
+
+hardening_ssh_permit_root_login: "no"
+hardening_ssh_password_authentication: false
+hardening_ssh_allow_users: []
+hardening_ssh_allow_groups: []
+hardening_ssh_max_auth_tries: "{{ 3 if hardening_profile == 'extreme' else 4 }}"
+hardening_ssh_max_sessions: 10
+hardening_ssh_login_grace_time: "{{ 30 if hardening_profile == 'extreme' else 60 }}"
+hardening_ssh_client_alive_interval: 300
+hardening_ssh_client_alive_count_max: 3
+hardening_ssh_allow_tcp_forwarding: "{{ hardening_profile == 'basic' }}"
+hardening_ssh_allow_agent_forwarding: "{{ hardening_profile == 'basic' }}"
+hardening_ssh_x11_forwarding: false
+hardening_ssh_gssapi_authentication: false
+hardening_ssh_strict_algorithms: "{{ hardening_profile == 'extreme' }}"
+hardening_ssh_match_overrides_allowed: false
+
+hardening_crypto_policy_modules: "{{ ['PQ', 'NO-SHA1'] if hardening_profile == 'extreme' else ['PQ'] }}"
+
+hardening_auditd_immutable: "{{ hardening_profile == 'extreme' }}"
+
+hardening_home_permissions_enabled: "{{ hardening_profile != 'basic' }}"
+
+hardening_firewall_allowed_ports:
+  - 22/tcp
+
+# Ports where services listen that the firewall is meant to block; the safety check leaves them out.
+hardening_firewall_ignored_ports: []
+
+hardening_updates_security_only: true

@@ -1,0 +1,24 @@
+---
+__hardening_ssh_service: ssh
+__hardening_pwquality_package: libpam-pwquality
+__hardening_pam_auth_files:
+  - /etc/pam.d/common-auth
+__hardening_pam_password_files:
+  - /etc/pam.d/common-password
+__hardening_pam_rewrite_command: pam-auth-update --force
+__hardening_pam_nullok_command: pam-auth-update --package
+__hardening_auditd_packages:
+  - auditd
+  - audispd-plugins
+__hardening_auditd_network_paths:
+  - /etc/netplan
+  - /etc/network
+  - /etc/networks
+__hardening_auditd_mac_paths:
+  - /etc/apparmor
+  - /etc/apparmor.d
+__hardening_firewall_package: ufw
+__hardening_updates_package: unattended-upgrades
+__hardening_updates_timers:
+  - apt-daily.timer
+  - apt-daily-upgrade.timer

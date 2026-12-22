@@ -1,0 +1,3 @@
+---
+- name: Audit the hardened hosts
+  ansible.builtin.import_playbook: gh_26zl.linux_hardening.audit

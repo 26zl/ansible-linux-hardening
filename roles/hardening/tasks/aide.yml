@@ -1,0 +1,8 @@
+---
+- name: Set up AIDE on the Debian family
+  ansible.builtin.import_tasks: aide_debian.yml
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Set up AIDE on the Red Hat family
+  ansible.builtin.import_tasks: aide_redhat.yml
+  when: ansible_facts['os_family'] == 'RedHat'

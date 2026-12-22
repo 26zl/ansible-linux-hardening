@@ -1,0 +1,11 @@
+---
+profile: production
+
+exclude_paths:
+  - .ansible/
+  - .venv/
+  - context/
+
+# Release notes live in CHANGELOG.md.
+skip_list:
+  - galaxy[no-changelog]

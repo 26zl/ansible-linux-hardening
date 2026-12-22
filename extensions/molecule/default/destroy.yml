@@ -1,0 +1,10 @@
+---
+- name: Remove the test containers
+  hosts: molecule
+  gather_facts: false
+  tasks:
+    - name: Remove the container
+      containers.podman.podman_container:
+        name: "{{ inventory_hostname }}"
+        state: absent
+      delegate_to: localhost

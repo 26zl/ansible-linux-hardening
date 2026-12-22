@@ -1,0 +1,7 @@
+---
+galaxy_info:
+  author: 26zl
+  description: Hardens a Linux server, based on the CIS Benchmarks and DISA STIGs
+  license: MIT
+  min_ansible_version: "2.16"
+dependencies: []

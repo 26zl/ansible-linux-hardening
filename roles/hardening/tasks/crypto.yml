@@ -1,0 +1,57 @@
+---
+- name: Install the crypto policy tools
+  ansible.builtin.package:
+    name: crypto-policies-scripts
+    state: present
+  register: __hardening_crypto_install
+
+- name: Configure the crypto policy
+  when: not (ansible_check_mode and __hardening_crypto_install is changed)
+  block:
+    - name: Write the policy module for the SSH server
+      ansible.builtin.template:
+        src: crypto-policy-ssh.pmod.j2
+        dest: /etc/crypto-policies/policies/modules/{{ __hardening_crypto_module }}.pmod
+        owner: root
+        group: root
+        mode: "0644"
+      register: __hardening_crypto_module_file
+
+    - name: Read the crypto policy
+      ansible.builtin.command: update-crypto-policies --show
+      register: __hardening_crypto_current
+      changed_when: false
+      check_mode: false
+
+    - name: Find the policy modules that the release ships
+      ansible.builtin.find:
+        paths: /usr/share/crypto-policies/policies/modules
+        patterns: "*.pmod"
+      register: __hardening_crypto_shipped
+
+    # Setting the policy also regenerates the files of a module that changed.
+    - name: Set the crypto policy
+      ansible.builtin.command: update-crypto-policies --set {{ __hardening_crypto_target }}
+      changed_when: true
+      notify: Reload the SSH server
+      when:
+        - __hardening_crypto_parts[0] != 'FIPS'
+        - __hardening_crypto_target != __hardening_crypto_current.stdout | trim or __hardening_crypto_module_file is changed
+      vars:
+        __hardening_crypto_parts: "{{ __hardening_crypto_current.stdout | trim | split(':') }}"
+        __hardening_crypto_known: >-
+          {{ __hardening_crypto_shipped.files | map(attribute='path') | map('basename')
+             | map('regex_replace', '[.]pmod$', '') | list }}
+        # LEGACY gives way to DEFAULT. Modules that are set stay, and a module is not added over its opposite, such as NO-SHA1 over SHA1.
+        __hardening_crypto_target: >-
+          {%- set policy = namespace(modules=__hardening_crypto_parts[1:] | reject('eq', __hardening_crypto_module) | list) -%}
+          {%- for module in hardening_crypto_policy_modules if module in __hardening_crypto_known and module not in policy.modules -%}
+          {%-   if (module[3:] if module.startswith('NO-') else 'NO-' ~ module) not in policy.modules -%}
+          {%-     set policy.modules = policy.modules + [module] -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {%- set base = 'DEFAULT' if __hardening_crypto_parts[0] == 'LEGACY' else __hardening_crypto_parts[0] -%}
+          {{ ([base] + policy.modules + [__hardening_crypto_module]) | join(':') }}
+
+    - name: Reload the SSH server before anything else can fail
+      ansible.builtin.meta: flush_handlers

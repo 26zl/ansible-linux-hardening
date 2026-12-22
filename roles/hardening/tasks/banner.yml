@@ -1,0 +1,35 @@
+---
+# Proxmox VE writes the address of its web interface to /etc/issue at every boot.
+- name: Check whether pvebanner is installed
+  ansible.builtin.stat:
+    path: /usr/bin/pvebanner
+  register: __hardening_pvebanner
+
+- name: Mask pvebanner, which would replace /etc/issue at the next boot
+  ansible.builtin.systemd_service:
+    name: pvebanner.service
+    masked: true
+  when: __hardening_pvebanner.stat.exists
+
+# Proxmox Backup Server does the same on a host without pvebanner.
+- name: Check whether the banner service of Proxmox Backup Server is installed
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system/proxmox-backup-banner.service
+  register: __hardening_pbs_banner
+
+- name: Mask the banner service of Proxmox Backup Server, which would replace /etc/issue at the next boot
+  ansible.builtin.systemd_service:
+    name: proxmox-backup-banner.service
+    masked: true
+  when: __hardening_pbs_banner.stat.exists
+
+- name: Write the login banners
+  ansible.builtin.copy:
+    content: "{{ hardening_banner_text | trim }}\n"
+    dest: "{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - /etc/issue
+    - /etc/issue.net

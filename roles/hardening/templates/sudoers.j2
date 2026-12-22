@@ -1,0 +1,5 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+Defaults use_pty
+{% if not __hardening_sudo_rs %}
+Defaults logfile="{{ hardening_sudo_log_file }}"
+{% endif %}

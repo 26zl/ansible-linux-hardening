@@ -1,0 +1,9 @@
+# Managed by Ansible: gh_26zl.linux_hardening
+# Applies to the SSH server only; the SSH client and the rest of the system keep the policy.
+cipher@openssh-server = -*-CBC{{ ' -*-CTR' if hardening_ssh_strict_algorithms | bool else '' }}
+mac@openssh-server = -HMAC-SHA1
+{% if hardening_ssh_strict_algorithms | bool %}
+etm@openssh-server = DISABLE_NON_ETM
+key_exchange@openssh-server = -DHE
+group@openssh-server = -SECP256R1 -SECP384R1 -SECP521R1
+{% endif %}
