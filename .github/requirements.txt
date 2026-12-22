@@ -6,9 +6,9 @@ ansible-compat==26.11.1 \
     # via
     #   ansible-lint
     #   molecule
-ansible-core==2.22.0 \
-    --hash=sha256:8285d4cc81c3e3eb2d954e75531724fe0ae154d228475638123451f034a74657 \
-    --hash=sha256:bf50b4a0cfa985e30585c7ba301897ea7050d224ca49d2816cab10e33a160e1c
+ansible-core==2.22.1 \
+    --hash=sha256:12faa3d9d61e4334bc8b38be6bb896196feafd240778c119f31e901329a79b59 \
+    --hash=sha256:6e6d1a811f23e811b3279ffc18d856a885647402f60d342276885ba9d5e70475
     # via
     #   -r requirements.in
     #   ansible-compat
@@ -455,7 +455,7 @@ pluggy==1.7.0 \
     --hash=sha256:7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec \
     --hash=sha256:d1eaa46ebb595891b860ab086b4d09c8588af65ebd4361b8e8f4bb8920b90ba8
     # via molecule
-pycparser==3.12 ; implementation_name != 'PyPy' \
+pycparser==3.12 \
     --hash=sha256:a076f3f489b39b43ed13563a1dafe42447445bec2e294154ec5c57fcdda4c85e \
     --hash=sha256:f03387877eab82ce01bbdfd0ba7252ee55a90b1c708d5129e2ce915475cf1db6
     # via cffi
