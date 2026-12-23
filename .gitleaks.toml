@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The sshd setting value prohibit-password in a test fixture is not a credential"
+condition = "AND"
+paths = ['''^tests/test_sshd_match_overrides\.py$''']
+regexes = ['''permitrootlogin="prohibit-password"''']
