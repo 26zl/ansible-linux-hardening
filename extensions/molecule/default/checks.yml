@@ -339,6 +339,63 @@
             path: /etc/systemd/journald.conf.d/zz-hardening-check.conf
             state: absent
 
+    # Setting the crypto policy restarts the SSH server, which exits on a configuration that it rejects.
+    - name: Leave the SSH server running when its configuration is broken before a policy change
+      when:
+        - ansible_facts['os_family'] == 'RedHat'
+        - profile != 'basic'
+      block:
+        - name: Write a drop-in that sshd rejects
+          ansible.builtin.copy:
+            content: "NotAnSshdKeyword yes\n"
+            dest: /etc/ssh/sshd_config.d/99-hardening-check.conf
+            owner: root
+            group: root
+            mode: "0600"
+
+        - name: Remove the policy module, so that the run has to set the policy
+          ansible.builtin.file:
+            path: /etc/crypto-policies/policies/modules/HARDENING-SSH.pmod
+            state: absent
+
+        - name: Run the crypto area with the broken configuration
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_crypto_enabled: true
+
+        - name: Fail, because the role went on
+          ansible.builtin.fail:
+            msg: No check stopped the run.
+      rescue:
+        - name: Read whether the SSH server runs
+          ansible.builtin.command: systemctl is-active sshd  # noqa: command-instead-of-module
+          register: crypto_check_sshd
+          changed_when: false
+          failed_when: false
+
+        - name: Check that the check stopped the run before the policy restarted the SSH server
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name is search('Check that the SSH server accepts its configuration before the policy restarts it$')
+              - crypto_check_sshd.stdout == 'active'
+            fail_msg: "The run stopped at \"{{ ansible_failed_task.name }}\": {{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+      always:
+        - name: Remove the drop-in that sshd rejects
+          ansible.builtin.file:
+            path: /etc/ssh/sshd_config.d/99-hardening-check.conf
+            state: absent
+
+        - name: Put the policy module back
+          ansible.builtin.include_role:
+            name: gh_26zl.linux_hardening.hardening
+          vars:
+            hardening_crypto_enabled: true
+          when:
+            - ansible_facts['os_family'] == 'RedHat'
+            - profile != 'basic'
+
     # Containers have no audit rules of their own, and locked rules cannot be deleted. Another file loads a rule with
     # the key of the deleted one, so the kernel has as many rules with that key as before.
     - name: Load an audit rule again that was deleted from the kernel
