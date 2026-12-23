@@ -195,7 +195,9 @@ allow list in `hardening_ssh_allow_users` or `hardening_ssh_allow_groups` must i
 user of the run, though the host part of a `user@host` pattern is not checked. The role also
 refuses an `/etc/ssh/sshd_config` that includes the drop-ins below a `Match` block, where sshd
 would reject them. On a node of a Proxmox VE cluster it stops when root logins with keys, SSH
-forwarding or the allow lists would shut out the other nodes.
+forwarding or the allow lists would shut out the other nodes. On the Red Hat family it runs
+`sshd -t` before it sets the crypto policy, because that restarts the SSH server, which then exits
+on a configuration that it rejects.
 
 Before it enables the firewall, the role makes sure that the port list holds the SSH port of the
 run. Every TCP or UDP port that a service listens on must also be in
