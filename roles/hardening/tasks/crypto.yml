@@ -29,11 +29,9 @@
         patterns: "*.pmod"
       register: __hardening_crypto_shipped
 
-    # Setting the policy also regenerates the files of a module that changed.
-    - name: Set the crypto policy
-      ansible.builtin.command: update-crypto-policies --set {{ __hardening_crypto_target }}
-      changed_when: true
-      notify: Reload the SSH server
+    # Setting the policy also regenerates the files of a module that changed, and restarts the SSH server, which exits
+    # on a configuration that it rejects.
+    - name: Change the crypto policy
       when:
         - __hardening_crypto_parts[0] != 'FIPS'
         - __hardening_crypto_target != __hardening_crypto_current.stdout | trim or __hardening_crypto_module_file is changed
@@ -52,6 +50,16 @@
           {%- endfor -%}
           {%- set base = 'DEFAULT' if __hardening_crypto_parts[0] == 'LEGACY' else __hardening_crypto_parts[0] -%}
           {{ ([base] + policy.modules + [__hardening_crypto_module]) | join(':') }}
+      block:
+        - name: Check that the SSH server accepts its configuration before the policy restarts it
+          ansible.builtin.shell: "! command -v sshd > /dev/null || sshd -t"  # noqa: command-instead-of-shell
+          changed_when: false
+          check_mode: false
+
+        - name: Set the crypto policy
+          ansible.builtin.command: update-crypto-policies --set {{ __hardening_crypto_target }}
+          changed_when: true
+          notify: Reload the SSH server
 
     - name: Reload the SSH server before anything else can fail
       ansible.builtin.meta: flush_handlers
